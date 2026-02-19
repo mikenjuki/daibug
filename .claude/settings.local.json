@@ -15,7 +15,24 @@
       "Bash(bun upgrade:*)",
       "Bash(npx tsc:*)",
       "Bash(bunx tsc:*)",
-      "Bash(git init:*)"
+      "Bash(git init:*)",
+      "Bash(bun run:*)",
+      "Bash(curl:*)",
+      "Bash(powershell:*)",
+      "Bash(bun add:*)",
+      "Bash(\"D:\\\\Dev\\\\code-projects\\\\2026\\\\daibug\\\\extension\\\\icons\\\\generate_icon.js\" << 'SCRIPT'\nconst fs = require\\('fs'\\);\nconst zlib = require\\('zlib'\\);\n\nconst width = 48;\nconst height = 48;\nconst r = 0x2D, g = 0x5B, b = 0xA4;\n\nconst rawData = Buffer.alloc\\(height * \\(1 + width * 3\\)\\);\nfor \\(let y = 0; y < height; y++\\) {\n  const rowOffset = y * \\(1 + width * 3\\);\n  rawData[rowOffset] = 0x00;\n  for \\(let x = 0; x < width; x++\\) {\n    const px = rowOffset + 1 + x * 3;\n    rawData[px] = r;\n    rawData[px + 1] = g;\n    rawData[px + 2] = b;\n  }\n}\n\nconst compressed = zlib.deflateSync\\(rawData\\);\n\nfunction makeChunk\\(type, data\\) {\n  const len = Buffer.alloc\\(4\\);\n  len.writeUInt32BE\\(data.length, 0\\);\n  const typeAndData = Buffer.concat\\([Buffer.from\\(type, 'ascii'\\), data]\\);\n  const crc = crc32\\(typeAndData\\);\n  const crcBuf = Buffer.alloc\\(4\\);\n  crcBuf.writeUInt32BE\\(crc >>> 0, 0\\);\n  return Buffer.concat\\([len, typeAndData, crcBuf]\\);\n}\n\nfunction crc32\\(buf\\) {\n  let c = 0xFFFFFFFF;\n  for \\(let i = 0; i < buf.length; i++\\) {\n    c ^= buf[i];\n    for \\(let j = 0; j < 8; j++\\) {\n      c = \\(c >>> 1\\) ^ \\(c & 1 ? 0xEDB88320 : 0\\);\n    }\n  }\n  return \\(c ^ 0xFFFFFFFF\\) >>> 0;\n}\n\nconst ihdrData = Buffer.alloc\\(13\\);\nihdrData.writeUInt32BE\\(width, 0\\);\nihdrData.writeUInt32BE\\(height, 4\\);\nihdrData[8] = 8;\nihdrData[9] = 2;\nihdrData[10] = 0;\nihdrData[11] = 0;\nihdrData[12] = 0;\n\nconst signature = Buffer.from\\([137, 80, 78, 71, 13, 10, 26, 10]\\);\n\nconst png = Buffer.concat\\([\n  signature,\n  makeChunk\\('IHDR', ihdrData\\),\n  makeChunk\\('IDAT', compressed\\),\n  makeChunk\\('IEND', Buffer.alloc\\(0\\)\\)\n]\\);\n\nfs.writeFileSync\\('D:\\\\\\\\Dev\\\\\\\\code-projects\\\\\\\\2026\\\\\\\\daibug\\\\\\\\extension\\\\\\\\icons\\\\\\\\icon48.png', png\\);\nconsole.log\\('Created icon48.png \\(' + png.length + ' bytes\\)'\\);\nSCRIPT)",
+      "Bash(bunx playwright install:*)",
+      "Bash(where:*)",
+      "Bash(dir:*)",
+      "Bash(dir \"C:\\\\Program Files \\(x86\\)\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\")",
+      "Bash(set DAIBUG_E2E_HEADED=1)",
+      "Bash(netstat:*)",
+      "Bash(findstr:*)",
+      "Bash(taskkill:*)",
+      "Bash(bun:*)",
+      "Bash(echo:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)"
     ]
   }
 }

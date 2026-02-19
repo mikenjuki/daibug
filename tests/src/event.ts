@@ -3,6 +3,7 @@ import type { DaibugEvent, EventSource, EventLevel } from "./types";
 const VALID_SOURCES: ReadonlySet<string> = new Set([
   "vite",
   "next",
+  "devserver",
   "browser:console",
   "browser:network",
   "browser:dom",
