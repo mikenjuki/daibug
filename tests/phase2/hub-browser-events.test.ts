@@ -73,7 +73,7 @@ describe("Hub ingestion — browser:console events", () => {
   });
 
   it("stores a browser:console event sent over WebSocket", async () => {
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:console",
       level: "error",
       payload: {
@@ -95,7 +95,7 @@ describe("Hub ingestion — browser:console events", () => {
   });
 
   it("browser:console event has correct schema after storage", async () => {
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:console",
       level: "warn",
       payload: { message: "Schema test warning" },
@@ -117,7 +117,7 @@ describe("Hub ingestion — browser:console events", () => {
   });
 
   it("browser:console event appears in GET /events response", async () => {
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:console",
       level: "debug",
       payload: { message: "api-visibility-test" },
@@ -125,7 +125,7 @@ describe("Hub ingestion — browser:console events", () => {
 
     await new Promise((r) => setTimeout(r, 150));
 
-    const res = await fetch(`http://127.0.0.1:${p.httpPort}/events`);
+    const res = await fetch(`http://127.0.0.1:${hub.httpPort}/events`);
     const body: GetEventsResponse = await res.json();
     const match = body.events.find(
       (e) =>
@@ -153,7 +153,7 @@ describe("Hub ingestion — browser:network events", () => {
   });
 
   it("stores a browser:network event with request details", async () => {
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:network",
       level: "error",
       payload: {
@@ -177,7 +177,7 @@ describe("Hub ingestion — browser:network events", () => {
   });
 
   it("4xx network event is tagged level error", async () => {
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:network",
       level: "error",
       payload: { url: "/api/data", method: "POST", status: 404 },
@@ -192,7 +192,7 @@ describe("Hub ingestion — browser:network events", () => {
   });
 
   it("5xx network event is tagged level error", async () => {
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:network",
       level: "error",
       payload: { url: "/api/crash", method: "GET", status: 500 },
@@ -207,7 +207,7 @@ describe("Hub ingestion — browser:network events", () => {
   });
 
   it("2xx network event is tagged level info", async () => {
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:network",
       level: "info",
       payload: { url: "/api/ok", method: "GET", status: 200 },
@@ -239,7 +239,7 @@ describe("Hub ingestion — browser:dom events", () => {
   });
 
   it("stores a browser:dom snapshot event", async () => {
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:dom",
       level: "info",
       payload: {
@@ -326,7 +326,7 @@ describe("Hub — browser events broadcast to other WS clients", () => {
     const received: DaibugEvent[] = [];
 
     // Second client listens
-    const listener = new WebSocket(`ws://127.0.0.1:${p.wsPort}`);
+    const listener = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
     await new Promise<void>((r) => listener.on("open", r));
     listener.on("message", (data) => {
       received.push(JSON.parse(data.toString()));
@@ -336,7 +336,7 @@ describe("Hub — browser events broadcast to other WS clients", () => {
     await new Promise((r) => setTimeout(r, 50));
 
     // Extension client sends an event
-    await sendBrowserEvent(p.wsPort, {
+    await sendBrowserEvent(hub.wsPort, {
       source: "browser:console",
       level: "error",
       payload: { message: "broadcast-test-error" },

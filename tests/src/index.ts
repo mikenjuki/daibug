@@ -26,7 +26,7 @@ process.on("SIGTERM", shutdown);
 hub
   .start()
   .then(async () => {
-    console.log("daibug hub started — HTTP: 5000, WS: 4999");
+    console.log(`daibug hub started — HTTP: ${hub.httpPort}, WS: ${hub.wsPort}`);
     if (mcpServer) {
       await mcpServer.start();
       console.log("daibug MCP server started");

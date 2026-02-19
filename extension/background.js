@@ -32,9 +32,10 @@ function connectToPort(port) {
 
     const hub = existing || { ws: null, reconnectDelay: 1000, reconnectTimer: null };
     if (!existing) hubs.set(port, hub);
+    // Keep a strong reference while connecting; MV3 workers may GC unreferenced sockets.
+    hub.ws = socket;
 
     socket.onopen = () => {
-      hub.ws = socket;
       hub.reconnectDelay = 1000;
     };
 
@@ -94,15 +95,61 @@ function relayCommandToLocalTabs(command) {
     .catch(() => {});
 }
 
-// Try connecting to all candidate ports
+// Path A: Try connecting to all known WS candidate ports
 function discoverAll() {
   for (const port of HUB_CANDIDATE_PORTS) {
     connectToPort(port);
   }
 }
 
+function hasActiveWsConnection() {
+  for (const [, hub] of hubs) {
+    if (!hub.ws) continue;
+    if (
+      hub.ws.readyState === WebSocket.OPEN ||
+      hub.ws.readyState === WebSocket.CONNECTING
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Path B: HTTP /ports scan — sequential fetches on a slower interval
+// to avoid starving WS connections in Chrome's per-host connection pool.
+const HTTP_SCAN_BASE = 5000;
+const HTTP_SCAN_COUNT = 20;
+const HTTP_SCAN_TIMEOUT = 200;
+const HTTP_SCAN_INTERVAL = 5000;
+
+async function discoverViaHttp() {
+  for (let i = 0; i < HTTP_SCAN_COUNT; i++) {
+    const httpPort = HTTP_SCAN_BASE + i;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), HTTP_SCAN_TIMEOUT);
+      const res = await fetch("http://127.0.0.1:" + httpPort + "/ports", { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && typeof data.wsPort === "number") {
+          connectToPort(data.wsPort);
+        }
+      }
+    } catch {
+      // connection refused or timeout — skip
+    }
+  }
+}
+
 // Listen for messages from content scripts and devtools panel
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message && message.type === "daibug_page_ready") {
+    discoverAll();
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message && message.source && message.level && message.payload) {
     sendToAllHubs(message);
   }
@@ -115,6 +162,13 @@ discoverAll();
 
 // Periodic re-discovery (catches hubs that start after the extension)
 setInterval(discoverAll, DISCOVERY_INTERVAL);
+
+// Slower HTTP /ports scan for discovering hubs on dynamic ports
+setInterval(() => {
+  if (!hasActiveWsConnection()) {
+    discoverViaHttp();
+  }
+}, HTTP_SCAN_INTERVAL);
 
 // Kick discovery when localhost tabs navigate so reconnect is faster in E2E.
 chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {

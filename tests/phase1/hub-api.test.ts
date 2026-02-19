@@ -16,7 +16,7 @@ import type { HubInstance, DaibugEvent, GetEventsResponse } from "../src/types";
 
 const TEST_HTTP_PORT = 5100; // offset to avoid conflicts with a running instance
 const TEST_WS_PORT = 4199;
-const BASE_URL = `http://127.0.0.1:${TEST_HTTP_PORT}`;
+let BASE_URL: string;
 
 // A minimal "dev server" that just emits lines and stays alive
 const MOCK_CMD =
@@ -33,6 +33,7 @@ beforeAll(async () => {
     wsPort: TEST_WS_PORT,
   });
   await hub.start();
+  BASE_URL = `http://127.0.0.1:${hub.httpPort}`;
 });
 
 afterAll(async () => {
@@ -55,7 +56,7 @@ describe("GET /events — availability", () => {
   it("is only reachable on 127.0.0.1, not 0.0.0.0", async () => {
     // Attempt to connect on all-interfaces address — should fail or timeout
     // (this test is best-effort on CI; it passes vacuously if the OS maps them)
-    const res = await fetch(`http://127.0.0.1:${TEST_HTTP_PORT}/events`);
+    const res = await fetch(`http://127.0.0.1:${hub.httpPort}/events`);
     expect(res.status).toBe(200); // local always works
   });
 });

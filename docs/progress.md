@@ -201,3 +201,31 @@ See `docs/issues.md` for details:
 - **ISS-006**: Test helper uses `null ?? "evaluation-result"` — can't be fixed without modifying test file
 - **ISS-007**: Windows EADDRINUSE in integration tests — hub.stop() port release timing
 - **ISS-008**: `onBrowserEvent` listener race — child spawns before servers, events arrive before listener registered
+
+---
+
+## Known Issue Fixes - 2026-02-19 (ISS-009)
+
+**Scope:** Phase 2 E2E stabilization after WS connectivity regression
+
+### Final Verification
+
+- E2E suite: `npm run test:e2e` -> 21/21 passing
+- E2E suite (second run): `npm run test:e2e` -> 21/21 passing
+- Non-E2E suite: `npm test` -> 213/213 passing
+
+### Issue Closed
+
+1. **ISS-009 - Extension did not connect to Hub reliably at E2E startup**
+- Root cause: startup timing race in extension WS relay path, amplified by early HTTP `/ports` scanning pressure in the service worker.
+- Fix A (`extension/content.js`): added direct localhost WS relay from content script with reconnect/backoff and command handling.
+- Fix B (`extension/background.js`): HTTP `/ports` scanning now runs only when there is no active WS connection.
+- Fix C (`extension/background.js`): added `daibug_page_ready` wake/discovery trigger for faster deterministic connect on localhost pages.
+- Fix D (`extension/manifest.json`): added explicit extension-page `connect-src` loopback allowances for localhost `http/ws` endpoints.
+
+### Net Result
+
+- `tests/phase2/e2e-console.test.ts`: 9/9 passing.
+- `tests/phase2/e2e-network.test.ts`: 6/6 passing.
+- `tests/phase2/e2e-dom-react-reconnect.test.ts`: 6/6 passing.
+- Phase 2 E2E gate is fully green and stable across repeated runs.

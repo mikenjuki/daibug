@@ -72,6 +72,10 @@ export interface HubInstance {
   getEvents(): DaibugEvent[];
   /** True if the child dev server process is currently running */
   readonly isDevServerRunning: boolean;
+  /** Actual HTTP port after start() resolves (may differ from requested port) */
+  readonly httpPort: number;
+  /** Actual WebSocket port after start() resolves (may differ from requested port) */
+  readonly wsPort: number;
   /** Clear all events from the ring buffer */
   clearEvents(): void;
   /** Get recent user interactions */
@@ -97,4 +101,9 @@ export interface HubStatus {
 
 export interface HubCommand {
   command: "snapshot_dom" | "capture_react";
+}
+
+export interface HubPorts {
+  httpPort: number;
+  wsPort: number;
 }

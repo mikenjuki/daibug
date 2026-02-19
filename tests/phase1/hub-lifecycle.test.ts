@@ -58,7 +58,7 @@ describe("Hub lifecycle — startup", () => {
     });
     await hub.start();
 
-    const res = await fetch(`http://127.0.0.1:${p.httpPort}/events`);
+    const res = await fetch(`http://127.0.0.1:${hub.httpPort}/events`);
     expect(res.status).toBe(200);
 
     await hub.stop();
@@ -121,7 +121,7 @@ describe("Hub lifecycle — shutdown", () => {
     await hub.stop();
 
     await expect(
-      fetch(`http://127.0.0.1:${p.httpPort}/events`),
+      fetch(`http://127.0.0.1:${hub.httpPort}/events`),
     ).rejects.toThrow(); // connection refused
   });
 

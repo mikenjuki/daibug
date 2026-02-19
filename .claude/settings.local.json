@@ -36,7 +36,9 @@
       "Bash(npx vitest run:*)",
       "Bash(npx playwright:*)",
       "Bash(del \"D:\\\\Dev\\\\code-projects\\\\2026\\\\daibug\\\\diag-content.mjs\")",
-      "Bash(npm run test:e2e:*)"
+      "Bash(npm run test:e2e:*)",
+      "Bash(npm test:*)",
+      "Bash(tasklist:*)"
     ]
   }
 }

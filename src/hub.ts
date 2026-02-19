@@ -17,23 +17,121 @@ import type {
   GetEventsResponse,
   EventSource,
   HubStatus,
+  HubPorts,
 } from "./types";
 
 const URL_PATTERN = /https?:\/\//;
-const BIND_RETRY_ATTEMPTS = 8;
-const BIND_RETRY_DELAY_MS = 250;
 const SERVER_CLOSE_TIMEOUT_MS = 1500;
 const CHILD_STOP_TIMEOUT_MS = 1500;
 const START_DRAIN_POLL_MS = 25;
 const START_DRAIN_MAX_MS = 700;
+const REBIND_ATTEMPTS_PER_PORT = 5;
+const REBIND_DELAY_MS = 120;
 
 function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function bindHttpPort(
+  buildServer: () => HttpServer,
+  startPort: number,
+): Promise<{ server: HttpServer; port: number }> {
+  let port = startPort;
+  while (port <= 65535) {
+    for (let attempt = 0; attempt < REBIND_ATTEMPTS_PER_PORT; attempt++) {
+      const server = buildServer();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: Error) => {
+            server.off("listening", onListening);
+            reject(err);
+          };
+          const onListening = () => {
+            server.off("error", onError);
+            resolve();
+          };
+          server.once("error", onError);
+          server.once("listening", onListening);
+          server.listen(port, "127.0.0.1");
+        });
+        return { server, port };
+      } catch (err: unknown) {
+        try {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        } catch {
+          /* ignore */
+        }
+
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EADDRINUSE") {
+          throw err;
+        }
+
+        if (attempt < REBIND_ATTEMPTS_PER_PORT - 1) {
+          await waitMs(REBIND_DELAY_MS);
+          continue;
+        }
+      }
+    }
+
+    port++;
+  }
+  throw new Error(`Failed to bind HTTP server starting from port ${startPort}`);
+}
+
+async function bindWsPort(
+  startPort: number,
+  skipPorts: Set<number>,
+  onConnection: (ws: WebSocket) => void,
+): Promise<{ wss: WebSocketServer; port: number }> {
+  let port = startPort;
+  while (port <= 65535) {
+    if (skipPorts.has(port)) {
+      port++;
+      continue;
+    }
+    for (let attempt = 0; attempt < REBIND_ATTEMPTS_PER_PORT; attempt++) {
+      try {
+        const wss = await new Promise<WebSocketServer>((resolve, reject) => {
+          let settled = false;
+          const server = new WebSocketServer(
+            { host: "127.0.0.1", port },
+            () => {
+              if (settled) return;
+              settled = true;
+              server.off("error", onError);
+              resolve(server);
+            },
+          );
+          const onError = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+          };
+          server.once("error", onError);
+          server.on("connection", onConnection);
+        });
+        return { wss, port };
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EADDRINUSE") {
+          throw err;
+        }
+
+        if (attempt < REBIND_ATTEMPTS_PER_PORT - 1) {
+          await waitMs(REBIND_DELAY_MS);
+          continue;
+        }
+      }
+    }
+    port++;
+  }
+  throw new Error(`Failed to bind WS server starting from port ${startPort}`);
+}
+
 export function createHub(options: HubOptions): HubInstance {
-  const httpPort = options.httpPort ?? 5000;
-  const wsPort = options.wsPort ?? 4999;
+  const requestedHttpPort = options.httpPort ?? 5000;
+  const requestedWsPort = options.wsPort ?? 4999;
   const buffer = createRingBuffer<DaibugEvent>(500);
   const interactions = createRingBuffer<InteractionEvent>(200);
   const eventListeners: Array<(event: DaibugEvent) => void> = [];
@@ -45,6 +143,8 @@ export function createHub(options: HubOptions): HubInstance {
   let started = false;
   let stopped = false;
   let _devServerRunning = false;
+  let resolvedHttpPort = requestedHttpPort;
+  let resolvedWsPort = requestedWsPort;
 
   // Source detection
   const detector = createDetector();
@@ -173,6 +273,22 @@ export function createHub(options: HubOptions): HubInstance {
       return;
     }
 
+    if (url.pathname === "/ports") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+
+      const ports: HubPorts = {
+        httpPort: resolvedHttpPort,
+        wsPort: resolvedWsPort,
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(ports));
+      return;
+    }
+
     if (url.pathname === "/command") {
       if (req.method !== "POST") {
         res.writeHead(405, { "Content-Type": "application/json" });
@@ -275,98 +391,22 @@ export function createHub(options: HubOptions): HubInstance {
         });
 
       // Start HTTP first so /status and /events are available before child output.
-      httpServer = null;
-      for (let attempt = 0; attempt < BIND_RETRY_ATTEMPTS; attempt++) {
-        const server = buildHttpServer();
-        try {
-          await new Promise<void>((resolve, reject) => {
-            const onError = (err: Error) => {
-              server.off("listening", onListening);
-              reject(err);
-            };
-            const onListening = () => {
-              server.off("error", onError);
-              resolve();
-            };
+      const httpResult = await bindHttpPort(buildHttpServer, requestedHttpPort);
+      httpServer = httpResult.server;
+      resolvedHttpPort = httpResult.port;
 
-            server.once("error", onError);
-            server.once("listening", onListening);
-            server.listen(httpPort, "127.0.0.1");
+      // Then start WebSocket server, skipping the HTTP port to avoid collisions.
+      const wsResult = await bindWsPort(
+        requestedWsPort,
+        new Set([resolvedHttpPort]),
+        (ws: WebSocket) => {
+          ws.on("message", (data) => {
+            handleWsMessage(data.toString());
           });
-          httpServer = server;
-          break;
-        } catch (err: unknown) {
-          try {
-            await new Promise<void>((resolve) => server.close(() => resolve()));
-          } catch {
-            /* ignore */
-          }
-
-          if (
-            attempt < BIND_RETRY_ATTEMPTS - 1 &&
-            (err as NodeJS.ErrnoException).code === "EADDRINUSE"
-          ) {
-            await waitMs(BIND_RETRY_DELAY_MS);
-            continue;
-          }
-
-          throw err;
-        }
-      }
-
-      if (!httpServer) {
-        throw new Error(`Failed to bind HTTP server on 127.0.0.1:${httpPort}`);
-      }
-
-      // Then start WebSocket server. Use constructor callback to avoid missing
-      // "listening" events in fast startup paths.
-      wss = null;
-      for (let attempt = 0; attempt < BIND_RETRY_ATTEMPTS; attempt++) {
-        try {
-          const wsServer = await new Promise<WebSocketServer>((resolve, reject) => {
-            let settled = false;
-
-            const server = new WebSocketServer(
-              { host: "127.0.0.1", port: wsPort },
-              () => {
-                if (settled) return;
-                settled = true;
-                server.off("error", onError);
-                resolve(server);
-              },
-            );
-
-            const onError = (err: Error) => {
-              if (settled) return;
-              settled = true;
-              reject(err);
-            };
-
-            server.once("error", onError);
-            server.on("connection", (ws: WebSocket) => {
-              ws.on("message", (data) => {
-                handleWsMessage(data.toString());
-              });
-            });
-          });
-
-          wss = wsServer;
-          break;
-        } catch (err: unknown) {
-          if (
-            attempt < BIND_RETRY_ATTEMPTS - 1 &&
-            (err as NodeJS.ErrnoException).code === "EADDRINUSE"
-          ) {
-            await waitMs(BIND_RETRY_DELAY_MS);
-            continue;
-          }
-          throw err;
-        }
-      }
-
-      if (!wss) {
-        throw new Error(`Failed to bind WS server on 127.0.0.1:${wsPort}`);
-      }
+        },
+      );
+      wss = wsResult.wss;
+      resolvedWsPort = wsResult.port;
 
       // Spawn child process after listeners are live to avoid startup races.
       child = spawn(options.cmd, {
@@ -545,6 +585,14 @@ export function createHub(options: HubOptions): HubInstance {
 
     get isDevServerRunning(): boolean {
       return _devServerRunning;
+    },
+
+    get httpPort(): number {
+      return resolvedHttpPort;
+    },
+
+    get wsPort(): number {
+      return resolvedWsPort;
     },
 
     clearEvents(): void {

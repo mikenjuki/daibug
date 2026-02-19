@@ -42,7 +42,7 @@ afterAll(async () => {
 describe("WebSocket server — connection", () => {
   it("accepts a connection on the configured port", async () => {
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
       ws.on("open", () => {
         ws.close();
         resolve();
@@ -57,7 +57,7 @@ describe("WebSocket server — connection", () => {
       { length: 3 },
       () =>
         new Promise<void>((resolve, reject) => {
-          const ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+          const ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
           ws.on("open", () => {
             ws.close();
             resolve();
@@ -73,7 +73,7 @@ describe("WebSocket server — connection", () => {
     // We simulate this by checking the server's host binding
     // (Full external rejection requires a proxy setup; here we verify
     //  the server is NOT listening on 0.0.0.0 by checking bind address)
-    const ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
     await new Promise<void>((resolve, reject) => {
       ws.on("open", () => {
         // Check the remote address in the upgrade handshake is local
@@ -93,7 +93,7 @@ describe("WebSocket server — message format", () => {
     const messages: string[] = [];
 
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
       ws.on("message", (data) => {
         messages.push(data.toString());
         ws.close();
@@ -115,7 +115,7 @@ describe("WebSocket server — message format", () => {
     let receivedEvent: DaibugEvent | null = null;
 
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
       ws.on("message", (data) => {
         receivedEvent = JSON.parse(data.toString()) as DaibugEvent;
         ws.close();
@@ -151,7 +151,7 @@ describe("WebSocket server — broadcast timing", () => {
     const timings: number[] = [];
 
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
 
       ws.on("open", () => {
         const sentAt = Date.now();
@@ -180,7 +180,7 @@ describe("WebSocket server — broadcast timing", () => {
     const messagesAfterConnect: DaibugEvent[] = [];
 
     await new Promise<void>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
       ws.on("open", () => {
         // Give it 300ms to receive any retroactive push
         setTimeout(() => {
@@ -204,7 +204,7 @@ describe("WebSocket server — broadcast timing", () => {
 describe("WebSocket server — resilience", () => {
   it("hub WS server keeps running after a client disconnects abruptly", async () => {
     // Open and immediately destroy (no graceful close)
-    const ws1 = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+    const ws1 = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
     await new Promise<void>((r) =>
       ws1.on("open", () => {
         ws1.terminate();
@@ -214,7 +214,7 @@ describe("WebSocket server — resilience", () => {
 
     // A second client should still be able to connect
     await new Promise<void>((resolve, reject) => {
-      const ws2 = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT}`);
+      const ws2 = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
       ws2.on("open", () => {
         ws2.close();
         resolve();

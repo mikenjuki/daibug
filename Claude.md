@@ -14,7 +14,7 @@ Before touching extension or Playwright code, read `docs/issues.md`.
 Current state (2026-02-19):
 - No open Phase 2 issues.
 - `npm run test:e2e` -> 21/21 passing
-- `npm test` -> 136/136 passing
+- `npm test` -> 213/213 passing
 
 ## What Fixed ISS-005 (for next time)
 
@@ -65,3 +65,29 @@ npm run test:e2e
 - Prefer extension/test-infra fixes first.
 - `src/` edits are allowed only when the real root cause is hub/runtime behavior (example: WS shutdown logic in `src/hub.ts`).
 
+
+## What Fixed ISS-009 (for next time)
+
+Problem was E2E flake/failure where extension service worker loaded but Hub stayed at `connectedClients: 0` during early assertions.
+
+Fixes applied:
+
+1. Direct WS relay in content script
+- File: `extension/content.js`
+- Added direct WS connections from localhost pages to hub candidate ports.
+- Added reconnect/backoff logic and command handling from WS `type: "command"` messages.
+- Kept runtime relay as fallback when no WS socket is open.
+
+2. Reduced startup contention in service worker
+- File: `extension/background.js`
+- HTTP `/ports` scan now runs only when no active WS connection exists.
+- Added immediate discovery trigger when content script sends `daibug_page_ready`.
+- Kept strong references to connecting sockets.
+
+3. Explicit extension connect-src loopback policy
+- File: `extension/manifest.json`
+- Added `content_security_policy.extension_pages` with localhost loopback `http` and `ws` `connect-src` entries.
+
+Verification:
+- `npm run test:e2e` -> 21/21 passing (verified twice)
+- `npm test` -> 213/213 passing

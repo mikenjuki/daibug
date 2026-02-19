@@ -135,7 +135,7 @@ describe("MCP tools with browser events from WebSocket", () => {
     server = createMcpServer(hub);
     await server.start();
 
-    ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT - 1}`);
+    ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
     await new Promise<void>((resolve, reject) => {
       ws.on("open", resolve);
       ws.on("error", reject);
@@ -250,7 +250,7 @@ describe("evaluate_in_browser round trip", () => {
     server = createMcpServer(hub);
     await server.start();
 
-    ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT - 2}`);
+    ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
     await new Promise<void>((resolve, reject) => {
       ws.on("open", resolve);
       ws.on("error", reject);
@@ -403,7 +403,7 @@ describe("snapshot_dom tool", () => {
     server = createMcpServer(hub);
     await server.start();
 
-    ws = new WebSocket(`ws://127.0.0.1:${TEST_WS_PORT - 4}`);
+    ws = new WebSocket(`ws://127.0.0.1:${hub.wsPort}`);
     await new Promise<void>((resolve, reject) => {
       ws.on("open", resolve);
       ws.on("error", reject);
