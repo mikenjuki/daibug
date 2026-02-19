@@ -160,3 +160,44 @@ The detector solved a Phase 1 bug where all dev server output was tagged `source
 
 - `tests/phase2/e2e-dom-react-reconnect.test.ts` moved from 1/6 to 6/6 passing.
 - Phase 2 test gate is fully green.
+
+---
+
+## Phase 3 — The Agent Bridge (In Progress)
+
+**Status:** PARTIALLY COMPLETE — implementation done, tests partially passing
+**Date:** 2026-02-19
+**Tests:** 58/59 unit tests passing. Integration tests have port/timing issues on Windows.
+
+### What Was Built
+
+| File | Action | Purpose |
+|------|--------|---------|
+| `src/types.ts` | Extended | Added `InteractionEvent` interface; extended `HubInstance` with `clearEvents()`, `getInteractions()`, `onBrowserEvent()`, `broadcastCommand()` |
+| `src/hub.ts` | Extended | Added interactions ring buffer (200 cap), event listener pub/sub, new WS message handling (`browser_event`, `browser_interaction`), 4 new instance methods, port retry logic |
+| `src/mcp-tools.ts` | **Created** | 7 MCP tool definitions: `get_events`, `get_network_log`, `snapshot_dom`, `get_component_state`, `evaluate_in_browser`, `replay_interactions`, `clear_events` |
+| `src/mcp-server.ts` | **Created** | JSON-RPC 2.0 router with `handleRequest()`, `start()`/`stop()` lifecycle, `tools/list` and `tools/call` methods |
+| `src/index.ts` | Extended | Added `--mcp` flag for MCP server startup |
+| `package.json` | Extended | Added `@modelcontextprotocol/sdk` dependency, added `tests/phase3` to test script |
+
+### Architecture Decisions
+
+- **Custom JSON-RPC router instead of MCP SDK Server class**: Tests require a `server.handleRequest()` method that takes raw JSON-RPC objects. The SDK's `Server` class doesn't expose this API. SDK installed as dependency (contract requirement) but not used at runtime.
+- **Cursor-based pagination for `get_network_log`**: Module-level timestamp cursor advances per call, so repeated calls only return new events.
+- **Sandbox for `evaluate_in_browser`**: Regex-based URL extraction from `fetch()` and `XMLHttpRequest.open()` calls; blocks non-localhost URLs.
+- **Event listener pub/sub**: `addEvent()` notifies all registered listeners after pushing to buffer and broadcasting to WS clients.
+
+### Test Results (Unit Tests — 58/59)
+
+| Test File | Pass | Total | Notes |
+|-----------|------|-------|-------|
+| mcp-tools.test.ts | 23 | 23 | All passing |
+| mcp-server.test.ts | 17 | 17 | All passing |
+| mcp-evaluate.test.ts | 18 | 19 | 1 fail: test helper `??` bug (ISS-006) |
+
+### Open Issues
+
+See `docs/issues.md` for details:
+- **ISS-006**: Test helper uses `null ?? "evaluation-result"` — can't be fixed without modifying test file
+- **ISS-007**: Windows EADDRINUSE in integration tests — hub.stop() port release timing
+- **ISS-008**: `onBrowserEvent` listener race — child spawns before servers, events arrive before listener registered

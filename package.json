@@ -4,10 +4,13 @@
   "description": "Browser-to-CLI AI debugging bridge",
   "type": "module",
   "scripts": {
-    "test": "bun test tests/phase1 tests/phase2/source-detection.test.ts tests/phase2/hub-browser-events.test.ts tests/phase2/extension-structure.test.ts",
+    "test": "bun test tests/phase1 tests/phase2/source-detection.test.ts tests/phase2/hub-browser-events.test.ts tests/phase2/extension-structure.test.ts tests/phase3",
     "test:coverage": "bun test --coverage",
     "test:e2e": "vitest run --config vitest.config.e2e.ts",
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

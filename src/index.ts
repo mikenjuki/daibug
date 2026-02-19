@@ -1,4 +1,5 @@
 import { createHub } from "./hub";
+import { createMcpServer } from "./mcp-server";
 
 const args = process.argv.slice(2);
 const cmdIndex = args.indexOf("--cmd");
@@ -9,9 +10,12 @@ if (cmdIndex === -1 || cmdIndex + 1 >= args.length) {
 }
 
 const cmd = args[cmdIndex + 1];
+const useMcp = args.includes("--mcp");
 const hub = createHub({ cmd });
+const mcpServer = useMcp ? createMcpServer(hub) : null;
 
 async function shutdown(): Promise<void> {
+  if (mcpServer) await mcpServer.stop();
   await hub.stop();
   process.exit(0);
 }
@@ -21,8 +25,12 @@ process.on("SIGTERM", shutdown);
 
 hub
   .start()
-  .then(() => {
+  .then(async () => {
     console.log("daibug hub started — HTTP: 5000, WS: 4999");
+    if (mcpServer) {
+      await mcpServer.start();
+      console.log("daibug MCP server started");
+    }
   })
   .catch((err: Error) => {
     console.error("Failed to start hub:", err);

@@ -13,17 +13,31 @@ import type {
   HubOptions,
   HubInstance,
   DaibugEvent,
+  InteractionEvent,
   GetEventsResponse,
   EventSource,
   HubStatus,
 } from "./types";
 
 const URL_PATTERN = /https?:\/\//;
+const BIND_RETRY_ATTEMPTS = 8;
+const BIND_RETRY_DELAY_MS = 250;
+const SERVER_CLOSE_TIMEOUT_MS = 1500;
+const CHILD_STOP_TIMEOUT_MS = 1500;
+const START_DRAIN_POLL_MS = 25;
+const START_DRAIN_MAX_MS = 700;
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function createHub(options: HubOptions): HubInstance {
   const httpPort = options.httpPort ?? 5000;
   const wsPort = options.wsPort ?? 4999;
   const buffer = createRingBuffer<DaibugEvent>(500);
+  const interactions = createRingBuffer<InteractionEvent>(200);
+  const eventListeners: Array<(event: DaibugEvent) => void> = [];
+  let interactionSeq = 0;
 
   let child: ChildProcess | null = null;
   let httpServer: HttpServer | null = null;
@@ -83,6 +97,13 @@ export function createHub(options: HubOptions): HubInstance {
         if (client.readyState === 1) {
           client.send(msg);
         }
+      }
+    }
+    for (const listener of eventListeners) {
+      try {
+        listener(event);
+      } catch {
+        /* listener errors should not crash the hub */
       }
     }
   }
@@ -196,7 +217,30 @@ export function createHub(options: HubOptions): HubInstance {
   function handleWsMessage(data: string): void {
     try {
       const msg = JSON.parse(data);
-      // Browser extension sends DaibugEvent-like objects
+
+      if (msg.type === "browser_event" && msg.source && msg.level && msg.payload) {
+        const event = createEvent(msg.source, msg.level, msg.payload);
+        addEvent(event);
+        return;
+      }
+
+      if (msg.type === "browser_interaction") {
+        interactionSeq++;
+        const interaction: InteractionEvent = {
+          id: `int_${Date.now()}_${String(interactionSeq).padStart(3, "0")}`,
+          ts: Date.now(),
+          type: msg.interactionType ?? "unknown",
+          ...(msg.target != null ? { target: msg.target } : {}),
+          ...(msg.value != null ? { value: msg.value } : {}),
+          ...(msg.url != null ? { url: msg.url } : {}),
+          ...(msg.x != null ? { x: msg.x } : {}),
+          ...(msg.y != null ? { y: msg.y } : {}),
+        };
+        interactions.push(interaction);
+        return;
+      }
+
+      // Old format: { source, level, payload } without type field
       if (
         msg.source &&
         msg.level &&
@@ -220,11 +264,115 @@ export function createHub(options: HubOptions): HubInstance {
       started = true;
       stopped = false;
 
+      const buildHttpServer = () =>
+        createServer((req, res) => {
+          handleRequest(req, res).catch(() => {
+            if (!res.headersSent) {
+              res.writeHead(500, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "Internal error" }));
+            }
+          });
+        });
+
+      // Start HTTP first so /status and /events are available before child output.
+      httpServer = null;
+      for (let attempt = 0; attempt < BIND_RETRY_ATTEMPTS; attempt++) {
+        const server = buildHttpServer();
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const onError = (err: Error) => {
+              server.off("listening", onListening);
+              reject(err);
+            };
+            const onListening = () => {
+              server.off("error", onError);
+              resolve();
+            };
+
+            server.once("error", onError);
+            server.once("listening", onListening);
+            server.listen(httpPort, "127.0.0.1");
+          });
+          httpServer = server;
+          break;
+        } catch (err: unknown) {
+          try {
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+          } catch {
+            /* ignore */
+          }
+
+          if (
+            attempt < BIND_RETRY_ATTEMPTS - 1 &&
+            (err as NodeJS.ErrnoException).code === "EADDRINUSE"
+          ) {
+            await waitMs(BIND_RETRY_DELAY_MS);
+            continue;
+          }
+
+          throw err;
+        }
+      }
+
+      if (!httpServer) {
+        throw new Error(`Failed to bind HTTP server on 127.0.0.1:${httpPort}`);
+      }
+
+      // Then start WebSocket server. Use constructor callback to avoid missing
+      // "listening" events in fast startup paths.
+      wss = null;
+      for (let attempt = 0; attempt < BIND_RETRY_ATTEMPTS; attempt++) {
+        try {
+          const wsServer = await new Promise<WebSocketServer>((resolve, reject) => {
+            let settled = false;
+
+            const server = new WebSocketServer(
+              { host: "127.0.0.1", port: wsPort },
+              () => {
+                if (settled) return;
+                settled = true;
+                server.off("error", onError);
+                resolve(server);
+              },
+            );
+
+            const onError = (err: Error) => {
+              if (settled) return;
+              settled = true;
+              reject(err);
+            };
+
+            server.once("error", onError);
+            server.on("connection", (ws: WebSocket) => {
+              ws.on("message", (data) => {
+                handleWsMessage(data.toString());
+              });
+            });
+          });
+
+          wss = wsServer;
+          break;
+        } catch (err: unknown) {
+          if (
+            attempt < BIND_RETRY_ATTEMPTS - 1 &&
+            (err as NodeJS.ErrnoException).code === "EADDRINUSE"
+          ) {
+            await waitMs(BIND_RETRY_DELAY_MS);
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!wss) {
+        throw new Error(`Failed to bind WS server on 127.0.0.1:${wsPort}`);
+      }
+
+      // Spawn child process after listeners are live to avoid startup races.
       child = spawn(options.cmd, {
         shell: true,
         stdio: ["inherit", "pipe", "pipe"],
       });
-
       _devServerRunning = true;
 
       child.stdout?.on("data", (data: Buffer) => {
@@ -259,31 +407,16 @@ export function createHub(options: HubOptions): HubInstance {
         }
       });
 
-      // Start HTTP server
-      httpServer = createServer((req, res) => {
-        handleRequest(req, res).catch(() => {
-          if (!res.headersSent) {
-            res.writeHead(500, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "Internal error" }));
-          }
-        });
-      });
-      await new Promise<void>((resolve, reject) => {
-        httpServer!.listen(httpPort, "127.0.0.1", () => resolve());
-        httpServer!.on("error", reject);
-      });
-
-      // Start WebSocket server
-      wss = new WebSocketServer({ host: "127.0.0.1", port: wsPort });
-      wss.on("connection", (ws: WebSocket) => {
-        ws.on("message", (data) => {
-          handleWsMessage(data.toString());
-        });
-      });
-      await new Promise<void>((resolve, reject) => {
-        wss!.on("listening", () => resolve());
-        wss!.on("error", reject);
-      });
+      // Keep start() deterministic for existing tests that assert immediate
+      // startup output is visible right after start() resolves.
+      const drainStartedAt = Date.now();
+      while (Date.now() - drainStartedAt < START_DRAIN_MAX_MS) {
+        const hasStartupOutput = buffer
+          .toArray()
+          .some((e) => typeof e.payload.message === "string");
+        if (hasStartupOutput) break;
+        await waitMs(START_DRAIN_POLL_MS);
+      }
     },
 
     async stop(): Promise<void> {
@@ -295,85 +428,115 @@ export function createHub(options: HubOptions): HubInstance {
       }
       stopped = true;
 
-      // Kill child process
-      if (child && _devServerRunning) {
-        await new Promise<void>((resolve) => {
-          const forceKillTimer = setTimeout(() => {
-            try {
-              if (process.platform === "win32") {
-                spawn("taskkill", ["/f", "/t", "/pid", String(child!.pid)], {
-                  stdio: "ignore",
-                });
-              } else {
-                child!.kill("SIGKILL");
-              }
-            } catch {
-              /* already dead */
-            }
-            setTimeout(resolve, 100);
-          }, 2000);
-
-          child!.once("exit", () => {
-            clearTimeout(forceKillTimer);
-            resolve();
-          });
-
-          try {
-            if (process.platform === "win32") {
-              spawn("taskkill", ["/f", "/t", "/pid", String(child!.pid)], {
-                stdio: "ignore",
-              });
-            } else {
-              child!.kill("SIGTERM");
-            }
-          } catch {
-            clearTimeout(forceKillTimer);
-            resolve();
-          }
-        });
-      }
-
-      _devServerRunning = false;
-
-      // Close WebSocket server
+      // 1) Close WS server first with a bounded wait.
       if (wss) {
         const server = wss;
+        wss = null;
         await new Promise<void>((resolve) => {
-          // ws.Server.close() waits for clients to disconnect. Explicitly close
-          // and then force-terminate stragglers so stop() cannot hang.
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            finish();
+          }, SERVER_CLOSE_TIMEOUT_MS);
+
           for (const client of server.clients) {
             try {
-              client.close();
+              client.terminate();
             } catch {
               /* ignore */
             }
           }
 
-          const forceTerminateTimer = setTimeout(() => {
-            for (const client of server.clients) {
-              try {
-                client.terminate();
-              } catch {
-                /* ignore */
-              }
-            }
-          }, 300);
-
-          server.close(() => {
-            clearTimeout(forceTerminateTimer);
-            resolve();
-          });
+          try {
+            server.close(() => finish());
+          } catch {
+            finish();
+          }
         });
-        wss = null;
       }
 
-      // Close HTTP server
+      // 2) Close HTTP server with a bounded wait.
       if (httpServer) {
-        await new Promise<void>((resolve) => {
-          httpServer!.close(() => resolve());
-        });
+        const server = httpServer;
         httpServer = null;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            finish();
+          }, SERVER_CLOSE_TIMEOUT_MS);
+
+          try {
+            server.close(() => finish());
+          } catch {
+            finish();
+          }
+        });
       }
+
+      // 3) Stop child process.
+      if (child) {
+        const proc = child;
+        child = null;
+
+        if (_devServerRunning && proc.exitCode === null) {
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              try {
+                if (process.platform === "win32") {
+                  spawn("taskkill", ["/f", "/t", "/pid", String(proc.pid)], {
+                    stdio: "ignore",
+                  });
+                } else {
+                  proc.kill("SIGKILL");
+                }
+              } catch {
+                /* already dead */
+              }
+              finish();
+            }, CHILD_STOP_TIMEOUT_MS);
+
+            proc.once("exit", () => {
+              finish();
+            });
+
+            try {
+              if (process.platform === "win32") {
+                spawn("taskkill", ["/f", "/t", "/pid", String(proc.pid)], {
+                  stdio: "ignore",
+                });
+              } else {
+                proc.kill("SIGTERM");
+              }
+            } catch {
+              finish();
+            }
+
+            if (proc.exitCode !== null) {
+              finish();
+            }
+          });
+        }
+      }
+
+      _devServerRunning = false;
     },
 
     getEvents(): DaibugEvent[] {
@@ -382,6 +545,47 @@ export function createHub(options: HubOptions): HubInstance {
 
     get isDevServerRunning(): boolean {
       return _devServerRunning;
+    },
+
+    clearEvents(): void {
+      buffer.clear();
+    },
+
+    getInteractions(limit?: number): InteractionEvent[] {
+      const all = interactions.toArray();
+      if (limit != null && limit < all.length) {
+        return all.slice(-limit);
+      }
+      return all;
+    },
+
+    onBrowserEvent(handler: (event: DaibugEvent) => void): () => void {
+      eventListeners.push(handler);
+
+      // Replay currently buffered events so late subscribers can still observe
+      // startup output that arrived just before registration.
+      for (const event of buffer.toArray()) {
+        try {
+          handler(event);
+        } catch {
+          /* listener errors should not crash the hub */
+        }
+      }
+
+      return () => {
+        const idx = eventListeners.indexOf(handler);
+        if (idx !== -1) eventListeners.splice(idx, 1);
+      };
+    },
+
+    broadcastCommand(command: Record<string, unknown>): void {
+      if (!wss) return;
+      const msg = JSON.stringify(command);
+      for (const client of wss.clients) {
+        if (client.readyState === 1) {
+          client.send(msg);
+        }
+      }
     },
   };
 

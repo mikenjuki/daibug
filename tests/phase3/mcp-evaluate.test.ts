@@ -26,12 +26,18 @@ function makeEvalHub(
 
       const delay = options.delayMs ?? 20;
       setTimeout(() => {
+        const hasExplicitResult = Object.prototype.hasOwnProperty.call(
+          options,
+          "respondWithResult",
+        );
         const fakeEvalEvent = createEvent(
           "browser:dom" as EventSource,
           "info" as EventLevel,
           {
             evaluationId: (cmd as { evaluationId: string }).evaluationId,
-            result: options.respondWithResult ?? "evaluation-result",
+            result: hasExplicitResult
+              ? options.respondWithResult
+              : "evaluation-result",
             ...(options.respondWithError
               ? { error: options.respondWithError, result: undefined }
               : {}),

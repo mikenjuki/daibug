@@ -197,8 +197,28 @@ If you are asked to build something, refer to the relevant test files and implem
 | Phase                    | Tests          | Implementation | Status                |
 | ------------------------ | -------------- | -------------- | --------------------- |
 | Phase 1 — Hub            | ✅ Written     | ✅ Complete    | Shipped — 87/87 tests |
-| Phase 2 — Extension      | ✅ Written     | ✅ Complete    | 49/49 non-E2E pass (E2E blocked by bun+Playwright Windows compat) |
+| Phase 2 — Extension      | ✅ Written     | ✅ Complete    | 157/157 pass (136 non-E2E + 21 E2E) |
 | Phase 3 — Agent Bridge   | ⬜ Not written | ⬜ Not started | Pending Phase 2       |
 | Phase 4 — Session Replay | ⬜ Not written | ⬜ Not started | Pending Phase 3       |
 
 **Active work:** Phase 2 complete. Phase 3 next.
+
+---
+
+## Phase 2 E2E Test Infrastructure — 2026-02-19
+
+### Final Verification
+- `npm run test:e2e` — **21/21 passing** (e2e-console 9, e2e-network 6, e2e-dom-react-reconnect 6)
+- `npm test` — **136/136 passing** (non-E2E via bun)
+
+### Issues Resolved (ISS-001 through ISS-005)
+
+| Issue | Root Cause | Fix |
+|-------|-----------|-----|
+| ISS-001 | bun + Playwright hangs on Windows | E2E runs on node/vitest; `vitest.config.e2e.ts`, `e2e-setup.ts`, `playwright-shim.ts` |
+| ISS-002 | Extension hardcoded WS port 4999 | Multi-port discovery in `background.js` across `[4999, 4850, 4860, 4870, 4875]` |
+| ISS-003 | `channel: 'chrome'` + headless block extensions | `playwright-shim.ts` strips channel, forces headed mode, waits for SW |
+| ISS-004 | Chrome CSP blocks inline `script.textContent` | `page-context.js` loaded via `script.src` + `web_accessible_resources` |
+| ISS-005 | 5 failures in dom-react-reconnect | Tab-targeted commands, faster discovery, React hook shim, local markup, clean WS shutdown |
+
+See `docs/issues.md` for full details on each resolution.

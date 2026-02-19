@@ -39,6 +39,19 @@ export interface RingBuffer<T> {
   clear(): void;
 }
 
+// ─── Interaction Event ───────────────────────────────────────────────────────
+
+export interface InteractionEvent {
+  id: string;
+  ts: number;
+  type: string;
+  target?: string;
+  value?: string;
+  url?: string;
+  x?: number;
+  y?: number;
+}
+
 // ─── Hub ─────────────────────────────────────────────────────────────────────
 
 export interface HubOptions {
@@ -59,6 +72,14 @@ export interface HubInstance {
   getEvents(): DaibugEvent[];
   /** True if the child dev server process is currently running */
   readonly isDevServerRunning: boolean;
+  /** Clear all events from the ring buffer */
+  clearEvents(): void;
+  /** Get recent user interactions */
+  getInteractions(limit?: number): InteractionEvent[];
+  /** Register a listener for browser events; returns unsubscribe function */
+  onBrowserEvent(handler: (event: DaibugEvent) => void): () => void;
+  /** Broadcast a command to all connected WebSocket clients */
+  broadcastCommand(command: Record<string, unknown>): void;
 }
 
 // ─── HTTP API Response Shapes ─────────────────────────────────────────────────
