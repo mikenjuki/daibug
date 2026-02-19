@@ -229,3 +229,34 @@ See `docs/issues.md` for details:
 - `tests/phase2/e2e-network.test.ts`: 6/6 passing.
 - `tests/phase2/e2e-dom-react-reconnect.test.ts`: 6/6 passing.
 - Phase 2 E2E gate is fully green and stable across repeated runs.
+
+---
+
+## Phase 4 - Session Replay & Intelligence (Complete)
+
+**Status:** COMPLETE  
+**Date:** 2026-02-19  
+**Tests:** `bun test tests/phase4/` -> **167/167 passing**; `npm test` -> **213/213 passing**
+
+### What Was Delivered
+
+- `src/config.ts`: `.daibugrc` defaults, loader, validator, merge, console filter parsing
+- `src/redactor.ts`: deep field redaction + URL-based body redaction + storage key redaction
+- `src/watch-rules.ts`: watch rule engine with URL glob matching, condition matching, 200-cap watched buffer
+- `src/session.ts`: session recorder, export/import, JSON round-trip support, and `diffSessions`
+- `src/types.ts`: Phase 4 contracts for config/session/watch/storage/tab models
+- `src/hub.ts`: config integration, redaction at ingestion, watch rule evaluation, session lifecycle, tab tracking, new HTTP endpoints
+- `src/mcp-tools.ts`: 11 new Phase 4 MCP tools (total 18), plus tab filtering support in `get_events`
+- `src/index.ts`: new CLI parsing and config override support for Phase 4 flags
+
+### Runtime/Behavior Outcomes
+
+- Watch rules can be added/removed/listed and matched events are retrievable separately from the main ring buffer
+- Sessions can be started/stopped/exported/imported and compared with structured diffs
+- Sensitive data is redacted before entering event storage
+- Tab metadata and `browser:storage` events are captured and queryable
+- Hub now serves Phase 4 endpoints: `/config`, `/watch-rules`, `/watched-events`, `/tabs`, `/session`
+
+### Notes
+
+- Phase 4 implementation required preserving test-driven compatibility across mocked hubs and live hub runtime paths.

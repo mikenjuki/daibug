@@ -1,6 +1,6 @@
-# Daibug — Phase 3 Implementation Contract
+# Daibug — Phase 4 Implementation Contract
 
-## The Agent Bridge
+## Session Replay, Intelligence, Watch Rules & Capture Configuration
 
 This document tells the AI agent exactly what to build so the tests pass.
 Do not change the tests. Change the implementation to match them.
@@ -15,33 +15,35 @@ Read these files in full:
 - `docs/ROADMAP.md`
 - `progress.md`
 - `summary.md`
+- `docs/issues.md`
 
-Phase 1 (Hub) and Phase 2 (Extension) are complete. 87 + 49 non-E2E tests pass. Do not touch any existing `src/` files, test files, or extension files unless this contract explicitly requires it.
+Phases 1, 2, and 3 are complete. 213 tests passing. Zero open issues.
+Do not touch any existing test files. Fix the implementation to match the tests.
 
 ---
 
 ## The Rule
 
-Tests are already written. Run them first:
+Tests are already written in `tests/phase4/`. Run them first:
 
 ```bash
-bun test tests/phase3/
+bun test tests/phase4/
 ```
 
-Every test will fail. Your job is to make them all pass by building the implementation. Never modify a test file to make it pass — fix the implementation.
+Every test will fail. Your job is to make them all pass. Never modify a test file.
 
 ---
 
-## What Phase 3 Is
+## What Phase 4 Is
 
-Phase 3 adds an MCP (Model Context Protocol) server to the Hub. Claude Code, Gemini CLI, or any MCP-compatible agent connects to Daibug as a tool provider and gets read/write access to the live browser session.
+Phase 4 closes every open question in the product. It has four distinct workstreams that must all ship together:
 
-The Hub already has two interfaces:
+1. **Session Replay** — record, export, import, and diff debug sessions
+2. **Watch Rules** — developer-specified filters that tell daibug what to pay attention to
+3. **Console Capture Filtering** — developer control over which console levels are captured
+4. **Configuration Layer** — `.daibugrc` project config file and CLI flags
 
-- HTTP on `127.0.0.1:5000`
-- WebSocket on `127.0.0.1:4999`
-
-Phase 3 adds a third: an MCP server exposed over **stdio**, which is how Claude Code and other CLI agents communicate with MCP servers.
+These are not independent features. They are interconnected: watch rules live in the config file, console filters affect what gets recorded in sessions, and sessions capture the active watch rule set at the time of recording.
 
 ---
 
@@ -50,360 +52,711 @@ Phase 3 adds a third: an MCP server exposed over **stdio**, which is how Claude 
 ```
 daibug/
 ├── src/
-│   ├── mcp-server.ts         ← MCP server: wires tools to the Hub instance
-│   └── mcp-tools.ts          ← Tool definitions, input schemas, and handlers
-└── tests/
-    └── phase3/
-        ├── mcp-tools.test.ts
-        ├── mcp-server.test.ts
-        ├── mcp-evaluate.test.ts
-        └── mcp-integration.test.ts   ← requires running Hub + mock extension
+│   ├── config.ts           ← .daibugrc loader, validator, and defaults
+│   ├── watch-rules.ts      ← WatchRule engine: matching, tagging, priority buffer
+│   ├── session.ts          ← Session recorder, serializer, importer, differ
+│   └── redactor.ts         ← Sensitive data redaction for events and payloads
+├── tests/
+│   └── phase4/
+│       ├── phase4-replay.test.ts
+│       ├── phase4-watch-rules.test.ts
+│       ├── phase4-config.test.ts
+│       └── phase4-integration.test.ts
 ```
 
-You will also need to modify:
+You will also modify:
 
-- `src/hub.ts` — add `evaluateInBrowser()` method and interaction replay buffer
-- `src/hub.ts` — add `getNetworkLog()` cursor-based method
-- `src/types.ts` — add `McpServerOptions`, `EvaluateRequest`, `EvaluateResponse` types
-- `src/index.ts` — add `--mcp` flag to start the MCP server alongside the Hub
-- `package.json` — add `@modelcontextprotocol/sdk` dependency
+- `src/types.ts` — add new types (see below)
+- `src/hub.ts` — integrate config, watch rules, session recorder, redactor
+- `src/mcp-tools.ts` — add 7 new MCP tools
+- `src/mcp-server.ts` — register new tools
+- `src/index.ts` — add new CLI flags
+- `extension/content.js` — add console level filtering, storage change monitoring, multi-tab tagging
+- `package.json` — no new runtime dependencies (use only what's already installed)
 
 ---
 
-## Dependency
+## Part 1 — Session Replay
 
-Install the official MCP SDK:
+### The .daibug File Format
 
-```bash
-bun add @modelcontextprotocol/sdk
+A `.daibug` file is a JSON file with this exact top-level structure:
+
+```typescript
+interface DaibugSession {
+  version: "1.0";
+  id: string; // session_{unix_ms}
+  exportedAt: number; // Unix ms
+  environment: SessionEnvironment;
+  config: DaibugConfig; // active config at time of export
+  events: DaibugEvent[]; // full event log at time of export
+  interactions: InteractionEvent[]; // full interaction log
+  watchedEvents: WatchedEvent[]; // events that matched watch rules
+  storageSnapshots: StorageSnapshot[]; // localStorage snapshots at each navigation
+  summary: SessionSummary; // computed at export time
+}
+
+interface SessionEnvironment {
+  framework: string; // "next" | "vite" | "devserver" | "unknown"
+  nodeVersion: string; // process.version
+  platform: string; // process.platform
+  daibugVersion: string; // from package.json
+  cmd: string; // the command that was run
+  startedAt: number; // Unix ms when hub started
+}
+
+interface SessionSummary {
+  totalEvents: number;
+  errorCount: number;
+  warnCount: number;
+  networkRequests: number;
+  failedRequests: number; // 4xx + 5xx
+  interactionCount: number;
+  duration: number; // ms from first to last event
+  topErrors: string[]; // up to 5 most frequent error messages
+}
+
+interface StorageSnapshot {
+  ts: number;
+  url: string;
+  tabId?: number;
+  localStorage: Record<string, string>;
+  sessionStorage: Record<string, string>;
+}
 ```
 
-Do not implement the MCP protocol from scratch. Use the SDK.
+### src/session.ts
+
+Export these functions:
+
+```typescript
+// Start recording — attaches to hub event stream
+export function createSessionRecorder(
+  hub: HubInstance,
+  config: DaibugConfig,
+): SessionRecorder;
+
+export interface SessionRecorder {
+  start(): void;
+  stop(): void;
+  export(filePath: string): Promise<void>; // writes .daibug JSON file
+  exportToString(): string; // returns JSON string (for tests)
+  getSnapshot(): DaibugSession; // current state without writing file
+}
+
+// Load a .daibug file from disk
+export function importSession(filePath: string): Promise<DaibugSession>;
+
+// Load from a JSON string (for tests)
+export function importSessionFromString(json: string): DaibugSession;
+
+// Compare two sessions — returns diff report
+export function diffSessions(a: DaibugSession, b: DaibugSession): SessionDiff;
+
+export interface SessionDiff {
+  summary: {
+    sessionA: string; // session ID
+    sessionB: string;
+    divergesAt?: number; // Unix ms of first divergence point, undefined if identical flow
+    identical: boolean;
+  };
+  eventDiff: {
+    onlyInA: DaibugEvent[];
+    onlyInB: DaibugEvent[];
+    different: Array<{ a: DaibugEvent; b: DaibugEvent; fields: string[] }>;
+  };
+  interactionDiff: {
+    onlyInA: InteractionEvent[];
+    onlyInB: InteractionEvent[];
+    firstDivergence?: { indexA: number; indexB: number };
+  };
+  networkDiff: {
+    endpointsOnlyInA: string[];
+    endpointsOnlyInB: string[];
+    statusDifferences: Array<{ url: string; statusA: number; statusB: number }>;
+  };
+  storageDiff: {
+    keysOnlyInA: string[];
+    keysOnlyInB: string[];
+    valueDifferences: Array<{ key: string; valueA: string; valueB: string }>;
+  };
+}
+```
+
+### Session MCP Tools (add to mcp-tools.ts)
+
+| Tool                  | Description                                            |
+| --------------------- | ------------------------------------------------------ |
+| `start_session`       | Begin recording a debug session                        |
+| `stop_session`        | Stop recording and return session summary              |
+| `export_session`      | Export current session to a .daibug file at given path |
+| `import_session`      | Load a .daibug file and return its summary             |
+| `diff_sessions`       | Compare two .daibug files and return the diff report   |
+| `get_session_summary` | Return summary of the current in-progress session      |
+
+#### `start_session`
+
+Input: `{ label?: string }` — optional human label for this session
+Returns: `{ sessionId: string, startedAt: number }`
+Side effect: resets the event buffer (calls `hub.clearEvents()`) and starts a fresh recording
+
+#### `stop_session`
+
+Input: `{}`
+Returns: `SessionSummary` JSON
+Side effect: stops recording, session data is preserved for export
+
+#### `export_session`
+
+Input: `{ path: string }` — absolute or relative file path ending in `.daibug`
+Returns: `{ path: string, sizeBytes: number, summary: SessionSummary }`
+Error: if no active or completed session exists
+
+#### `import_session`
+
+Input: `{ path: string }`
+Returns: `SessionSummary` plus top-level metadata (id, exportedAt, environment)
+Error: if file not found or invalid format
+
+#### `diff_sessions`
+
+Input: `{ pathA: string, pathB: string }`
+Returns: `SessionDiff` JSON
+Error: if either file not found or invalid
+
+#### `get_session_summary`
+
+Input: `{}`
+Returns: current `SessionSummary` for in-progress session, or last completed session
 
 ---
 
-## MCP Protocol Basics
+## Part 2 — Watch Rules
 
-MCP uses JSON-RPC 2.0 over stdio. The server reads newline-delimited JSON from stdin, writes newline-delimited JSON to stdout.
+### What a Watch Rule Is
+
+A watch rule is a named, persistent filter that tells daibug what to pay special attention to. When an event matches a watch rule, it is:
+
+1. Tagged with `watched: true` and the rule's `label` in its payload
+2. Stored in a dedicated `watchedEvents` buffer (capacity 200, separate from main ring buffer)
+3. Never evicted from the watched buffer even if the main ring buffer overflows
+
+```typescript
+interface WatchRule {
+  id: string; // rule_{timestamp}_{seq}
+  label: string; // human name — "checkout failures", "auth errors"
+  source?: EventSource; // if omitted, matches all sources
+  conditions: WatchConditions;
+  createdAt: number;
+  active: boolean;
+}
+
+interface WatchConditions {
+  // Network conditions
+  statusCodes?: number[]; // e.g. [400, 401, 403, 404, 500, 502, 503]
+  urlPattern?: string; // glob pattern: "/api/checkout*", "/api/auth/**"
+  methods?: string[]; // ["GET", "POST", "PUT", "DELETE"]
+
+  // Console conditions
+  levels?: EventLevel[]; // ["error", "warn"]
+  messageContains?: string; // substring match on payload.message
+
+  // General
+  payloadContains?: Record<string, unknown>; // partial match on payload fields
+}
+```
+
+### src/watch-rules.ts
+
+```typescript
+export function createWatchRuleEngine(hub: HubInstance): WatchRuleEngine;
+
+export interface WatchRuleEngine {
+  addRule(rule: Omit<WatchRule, "id" | "createdAt" | "active">): WatchRule;
+  removeRule(id: string): boolean;
+  listRules(): WatchRule[];
+  getWatchedEvents(limit?: number): WatchedEvent[];
+  clearWatchedEvents(): void;
+  // Called internally on every new event — do not call from tests
+  evaluate(event: DaibugEvent): boolean; // returns true if any rule matched
+}
+
+export interface WatchedEvent {
+  event: DaibugEvent;
+  matchedRule: Pick<WatchRule, "id" | "label">;
+  matchedAt: number;
+}
+```
+
+### URL Pattern Matching Rules
+
+- `*` matches any characters except `/`
+- `**` matches any characters including `/`
+- No external glob library — implement matching inline
+- Case-insensitive URL matching
+- Pattern is matched against the full path + query string
+
+Examples:
+
+- `/api/users` — exact match only
+- `/api/users*` — matches `/api/users`, `/api/users/123`, `/api/users?page=2`
+- `/api/**` — matches anything under `/api/`
+- `**/checkout` — matches `/checkout`, `/shop/checkout`, `/v2/shop/checkout`
+
+### Watch Rule MCP Tools (add to mcp-tools.ts)
+
+| Tool                   | Description                               |
+| ---------------------- | ----------------------------------------- |
+| `add_watch_rule`       | Register a new watch rule                 |
+| `remove_watch_rule`    | Remove a watch rule by ID                 |
+| `list_watch_rules`     | List all active watch rules               |
+| `get_watched_events`   | Return events that matched any watch rule |
+| `clear_watched_events` | Clear the watched events buffer           |
+
+#### `add_watch_rule`
+
+Input:
+
+```typescript
+{
+  label: string;                  // required
+  source?: string;
+  status_codes?: number[];
+  url_pattern?: string;
+  methods?: string[];
+  levels?: string[];
+  message_contains?: string;
+}
+```
+
+Returns: the created `WatchRule` object as JSON
+Validation: `label` is required. At least one condition field required. Invalid source/level values return error.
+
+#### `remove_watch_rule`
+
+Input: `{ id: string }`
+Returns: `{ removed: true, id: string }` or error if not found
+
+#### `list_watch_rules`
+
+Input: `{}`
+Returns: JSON array of all `WatchRule` objects
+
+#### `get_watched_events`
+
+Input: `{ limit?: number, rule_id?: string }` — limit defaults to 50, max 200
+Returns: JSON array of `WatchedEvent` objects, newest first
+
+#### `clear_watched_events`
+
+Input: `{}`
+Returns: `{ cleared: true, timestamp: number }`
+
+---
+
+## Part 3 — Console Capture Filtering
+
+### The Problem
+
+Right now the extension captures all console events regardless of level. A noisy app logging hundreds of `console.debug` calls per second floods the ring buffer. The developer should be able to say exactly which console levels they care about.
+
+### Console Filter Configuration
+
+Console filtering is specified in `.daibugrc` or via CLI flag and takes effect in the extension at capture time — events that don't match the filter are dropped before they ever reach the Hub.
+
+The filter is a set of levels to **include**:
+
+```typescript
+type ConsoleLevel = "log" | "debug" | "warn" | "error" | "all";
+
+interface ConsoleFilter {
+  include: ConsoleLevel[]; // default: ['error', 'warn', 'log']
+}
+```
+
+Presets (must be supported by name in config and CLI):
+
+- `"all"` — captures everything: log, debug, warn, error, unhandled rejections, uncaught exceptions
+- `"errors"` — captures only error and unhandledrejection and uncaughtexception
+- `"errors-and-warnings"` — captures error and warn
+- `"verbose"` — same as "all"
+- Custom array: `["error", "warn", "log"]`
+
+The Hub sends the active console filter to the extension via a WebSocket command when the extension connects and whenever the config changes:
 
 ```json
-// Client lists tools
-{ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }
-
-// Server responds
-{ "jsonrpc": "2.0", "id": 1, "result": { "tools": [ ...tool definitions... ] } }
-
-// Client calls a tool
-{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "get_events", "arguments": { "limit": 10 } } }
-
-// Server responds
-{ "jsonrpc": "2.0", "id": 2, "result": { "content": [{ "type": "text", "text": "[ ...events... ]" }] } }
-```
-
-All tool results must be returned as `content` arrays with `{ "type": "text", "text": string }` blocks. Serialize objects as JSON strings.
-
----
-
-## src/mcp-tools.ts
-
-Export a single factory function:
-
-```typescript
-export function createMcpTools(hub: HubInstance): McpTool[];
-```
-
-Each tool is an object with:
-
-- `name: string`
-- `description: string`
-- `inputSchema: JSONSchema`
-- `handler(args: unknown): Promise<McpToolResult>`
-
-### Tool: `get_events`
-
-Returns events from the ring buffer.
-
-Input schema:
-
-```typescript
 {
-  limit?: number;   // default 50, max 500, clamp silently (never error on out-of-range)
-  source?: string;  // filter by EventSource — invalid value returns empty array, not error
-  level?: string;   // filter by EventLevel — invalid value returns empty array, not error
-  since?: number;   // Unix ms — only events with ts > since
+  "type": "command",
+  "command": "set_console_filter",
+  "include": ["error", "warn"]
 }
 ```
 
-Returns: JSON-serialized `DaibugEvent[]` as a text content block.
+The extension applies this filter in `content.js` before forwarding events to the Hub.
 
-Logic:
+### New `EventLevel` values
 
-1. Call `hub.getEvents()` (synchronous)
-2. Apply filters in order: source → level → since → limit (take last N after filtering)
-3. Return `JSON.stringify(filteredEvents, null, 2)`
+Add to the `EventSource` enum (not EventLevel — these are sources):
+
+- No changes to EventSource
+
+Add to handling in extension:
+
+- `unhandledrejection` — currently captured, now respects the filter (treated as `error` level)
+- `uncaughtexception` — currently captured, now respects the filter (treated as `error` level)
 
 ---
 
-### Tool: `get_network_log`
+## Part 4 — Configuration Layer
 
-Returns network events since the last call. Stateful — advances a cursor per MCP session.
-
-Input schema:
+### src/config.ts
 
 ```typescript
+export interface DaibugConfig {
+  // Console capture
+  console: {
+    include: ConsoleLevel[]; // default: ['error', 'warn', 'log']
+  };
+
+  // Network capture
+  network: {
+    captureBody: boolean; // default: true — capture response bodies
+    maxBodySize: number; // default: 51200 (50kb)
+    ignore: string[]; // URL patterns to ignore entirely e.g. ["/__vite_hmr*", "/ws*"]
+  };
+
+  // Watch rules — loaded from config, merged with runtime rules
+  watch: Array<{
+    label: string;
+    source?: string;
+    statusCodes?: number[];
+    urlPattern?: string;
+    methods?: string[];
+    levels?: string[];
+    messageContains?: string;
+  }>;
+
+  // Redaction
+  redact: {
+    fields: string[]; // field names to redact: ["password", "token", "authorization", "cookie"]
+    urlPatterns: string[]; // URL patterns whose bodies are fully redacted: ["/api/auth*"]
+  };
+
+  // Hub
+  hub: {
+    httpPort: number; // default: 5000
+    wsPort: number; // default: 4999
+  };
+
+  // Session
+  session: {
+    autoStart: boolean; // default: false — start recording automatically on hub start
+    captureStorage: boolean; // default: true — capture localStorage snapshots on navigation
+  };
+}
+
+// Load config from .daibugrc in cwd, returns defaults if file not found
+export function loadConfig(cwd?: string): DaibugConfig;
+
+// Merge partial config with defaults — used for CLI flag overrides
+export function mergeConfig(
+  base: DaibugConfig,
+  overrides: Partial<DaibugConfig>,
+): DaibugConfig;
+
+// Validate config — returns array of error strings, empty if valid
+export function validateConfig(config: unknown): string[];
+
+// The default config
+export const DEFAULT_CONFIG: DaibugConfig;
+```
+
+### .daibugrc File Format
+
+JSON file, placed in project root. All fields optional — missing fields use defaults:
+
+```json
 {
-  include_successful?: boolean;  // default true — include 2xx responses
-  include_failed?: boolean;      // default true — include 4xx/5xx responses
+  "console": {
+    "include": ["error", "warn"]
+  },
+  "network": {
+    "ignore": ["/__vite_hmr*", "/ws*", "*.hot-update.*"]
+  },
+  "watch": [
+    {
+      "label": "auth failures",
+      "statusCodes": [401, 403],
+      "urlPattern": "/api/**"
+    },
+    {
+      "label": "checkout errors",
+      "statusCodes": [400, 500],
+      "urlPattern": "/api/checkout*"
+    }
+  ],
+  "redact": {
+    "fields": ["password", "token", "authorization", "cookie", "x-api-key"],
+    "urlPatterns": ["/api/auth*", "/api/login*"]
+  },
+  "session": {
+    "autoStart": true,
+    "captureStorage": true
+  }
 }
 ```
 
-Returns: JSON-serialized array of `browser:network` events since the cursor, then advances cursor to now.
+### CLI Flags (add to src/index.ts)
 
-Logic:
+```
+npx daibug dev --cmd "npm run dev" [options]
 
-1. Filter `hub.getEvents()` to `source === 'browser:network'`
-2. Return only those with `ts > cursor`
-3. Update cursor to `Date.now()`
-4. Apply `include_successful` / `include_failed` filters based on `payload.status`
-   - successful: status 100–399
-   - failed: status 400+
+Options:
+  --mcp                              Start MCP server alongside Hub
+  --console all|errors|errors-and-warnings|verbose|"error,warn,log"
+                                     Console capture filter (default: error,warn,log)
+  --watch-network "<pattern>:<codes>" Add a network watch rule
+                                     Example: --watch-network "/api/checkout*:400,500"
+  --redact "<field1,field2>"         Comma-separated fields to redact
+  --session-auto-start               Begin recording a session immediately on start
+  --config <path>                    Path to .daibugrc file (default: ./.daibugrc)
+  --no-config                        Ignore .daibugrc even if present
+```
 
-The cursor is per-tool-instance (module level in `mcp-tools.ts`), not per-call.
+CLI flags override .daibugrc values. `--no-config` disables .daibugrc entirely.
 
 ---
 
-### Tool: `snapshot_dom`
+## Part 5 — Sensitive Data Redaction
 
-Triggers an on-demand DOM snapshot from the extension and returns the result.
-
-Input schema:
+### src/redactor.ts
 
 ```typescript
-{
-  selector?: string;  // CSS selector to scope snapshot — default is full document
+export function createRedactor(config: DaibugConfig["redact"]): Redactor;
+
+export interface Redactor {
+  // Redact an event payload in-place — returns new object, never mutates
+  redactEvent(event: DaibugEvent): DaibugEvent;
+  // Redact a plain object — deep traversal
+  redactObject(obj: Record<string, unknown>): Record<string, unknown>;
+  // Check if a URL matches any redact URL pattern
+  isRedactedUrl(url: string): boolean;
 }
 ```
 
-Returns: Serialized DOM tree as text, or error message if no extension is connected or timeout occurs.
+Redaction rules:
 
-Logic:
-
-1. Send `{ type: 'command', command: 'snapshot_dom', selector }` via `hub.broadcastCommand()`
-2. Wait for a `browser:dom` event to appear in the event log (poll every 50ms)
-3. Timeout after 3000ms — return `{ error: 'DOM snapshot timed out — is the extension connected?' }`
-4. Return the `payload` of the first `browser:dom` event received after the command was sent
+- Any payload field whose key matches a redact field (case-insensitive) has its value replaced with `"[REDACTED]"`
+- Deep traversal — nested objects are also redacted
+- URLs matching `redact.urlPatterns` have their entire `requestBody` and `responseBody` replaced with `"[REDACTED - sensitive endpoint]"`
+- Redaction happens at ingestion time in the Hub — redacted data never enters the ring buffer
+- Session exports apply redaction again as a second pass before writing the file
 
 ---
 
-### Tool: `get_component_state`
+## Part 6 — Storage Monitoring
 
-Triggers a React component tree capture from the extension.
+### localStorage Change Capture
 
-Input schema:
+The extension now passively monitors localStorage for changes and sends them as events.
+
+New event source: `browser:storage` (add to `EventSource` enum in types.ts)
+
+Payload shape:
 
 ```typescript
 {
-  component_name?: string;  // filter to subtree containing this component name
+  type: 'set' | 'remove' | 'clear';
+  key?: string;         // for set/remove
+  value?: string;       // for set (after redaction)
+  previousValue?: string; // for set, if value changed
+  url: string;          // page URL where change occurred
+  tabId?: number;
 }
 ```
 
-Returns: Serialized React component tree as text, or error if no React detected or timeout.
+Implementation in `extension/content.js`:
 
-Logic:
+- Wrap `localStorage.setItem`, `localStorage.removeItem`, `localStorage.clear`
+- Each intercepted call sends a `browser:storage` event to the Hub
+- Values are subject to redaction rules — if the key matches a redact field, value becomes `"[REDACTED]"`
+- Storage monitoring respects a config flag `session.captureStorage` — if false, no storage events are sent
 
-1. Send `{ type: 'command', command: 'get_component_state', componentName }` via `hub.broadcastCommand()`
-2. Wait for a `browser:dom` event with `payload.type === 'react_tree'` (poll every 50ms)
-3. Timeout after 3000ms — return `{ error: 'Component state capture timed out — is React DevTools hook available?' }`
-4. Return `payload`
+### Storage Snapshot on Navigation
+
+When the page navigates (via `window.addEventListener('popstate')` and `window.addEventListener('beforeunload')`), the extension takes a full localStorage and sessionStorage snapshot and includes it in the session recorder's `storageSnapshots` array.
 
 ---
 
-### Tool: `evaluate_in_browser`
+## Part 7 — Multi-Tab Support
 
-Evaluates a JavaScript expression in the page context and returns the result.
+This was an open question in the roadmap. Resolution: **capture all tabs with clear distinction**.
 
-Input schema:
+Every event from the extension now includes tab metadata in its payload:
 
 ```typescript
+// Added to ALL browser events from extension
 {
-  expression: string;  // required — JS expression to evaluate
-  timeout?: number;    // ms to wait for result, default 3000, max 10000
+  tabId: number; // chrome.devtools.inspectedWindow.tabId
+  tabUrl: string; // current URL of the tab
+  tabTitle: string; // document.title
 }
 ```
 
-Returns: Stringified result of the expression, or error object.
+The Hub does not filter by tab — it receives events from all connected tabs. The agent can filter by `tabId` using `get_events`.
 
-Logic:
+Add a new `GET /tabs` endpoint to the Hub HTTP API:
 
-1. Validate `expression` is a non-empty string — return error if not
-2. Generate a unique `evaluationId` (`eval_${Date.now()}_${seq}`)
-3. Send `{ type: 'command', command: 'evaluate', expression, evaluationId }` via `hub.broadcastCommand()`
-4. Wait for a `browser:dom` event with `payload.evaluationId === evaluationId` (poll every 50ms)
-5. Timeout after `min(timeout, 10000)`ms
-6. Return `payload.result` on success, `payload.error` on failure
-
-**Sandboxing rules (enforced in the command, not the extension):**
-
-- Reject expressions containing `fetch(` targeting non-localhost URLs
-- Reject expressions containing `XMLHttpRequest` targeting non-localhost
-- Reject expressions accessing `process.env` — this is Hub-side; the browser doesn't have it anyway, but still reject
-- Everything else is allowed — the agent can freely query DOM, localStorage, component state, etc.
-
----
-
-### Tool: `replay_interactions`
-
-Returns a record of recent user interactions captured by the extension.
-
-Input schema:
-
-```typescript
+```json
 {
-  limit?: number;  // default 50, max 200
+  "tabs": [
+    {
+      "tabId": 1,
+      "url": "http://localhost:3000",
+      "title": "My App",
+      "connectedAt": 1708123456789
+    }
+  ]
 }
 ```
-
-Returns: JSON-serialized array of interaction events from the replay buffer.
-
-Logic:
-
-1. Call `hub.getInteractions(limit)` — this is a new method you add to the Hub
-2. Interactions are stored in a separate ring buffer (capacity 200) in the Hub
-3. Each interaction event has shape:
-
-```typescript
-{
-  id: string;
-  ts: number;
-  type: 'click' | 'input' | 'scroll' | 'navigation' | 'keydown';
-  target?: string;   // CSS selector of the element
-  value?: string;    // for input events
-  url?: string;      // for navigation events
-  x?: number;        // for click/scroll
-  y?: number;
-}
-```
-
-4. The extension sends these as WebSocket messages with `source: 'browser:interaction'`
-5. The Hub stores them in the interactions buffer, NOT the main event ring buffer
-
----
-
-### Tool: `clear_events`
-
-Clears the main event ring buffer.
-
-Input schema:
-
-```typescript
-{
-} // no arguments
-```
-
-Returns: `{ cleared: true, timestamp: number }` where timestamp is when the clear happened.
-
-Logic:
-
-1. Call `hub.clearEvents()` — this is a new method you add to Hub that calls `ringBuffer.clear()`
-2. Return confirmation object
-
----
-
-## src/mcp-server.ts
-
-Export a factory function:
-
-```typescript
-export function createMcpServer(
-  hub: HubInstance,
-  options?: McpServerOptions,
-): McpServer;
-```
-
-Where `McpServer` has:
-
-- `start(): Promise<void>` — connects to stdio, begins processing messages
-- `stop(): Promise<void>` — closes the server
-
-Behavior:
-
-- Uses `@modelcontextprotocol/sdk` `Server` class with stdio transport
-- Registers all 7 tools from `createMcpTools(hub)`
-- Server name: `"daibug"`, version: read from `package.json`
-- On `tools/list`: returns all 7 tool definitions
-- On `tools/call`: routes to correct handler, wraps result in MCP content block format
-- On unknown method: returns JSON-RPC error `-32601` (method not found)
-- Errors from tool handlers: returned as MCP error content blocks, not process crashes
 
 ---
 
 ## Hub Extensions Required
 
-Add these methods to the `HubInstance` interface and `createHub` implementation:
+Add to `HubInstance` interface and `createHub` implementation:
 
-### `hub.broadcastCommand(command: HubCommand): void`
+```typescript
+// Watch rules
+hub.getWatchRuleEngine(): WatchRuleEngine
+hub.getWatchedEvents(limit?: number): WatchedEvent[]
 
-Already exists from Phase 2. Verify it broadcasts to all connected WebSocket clients.
+// Session
+hub.getSessionRecorder(): SessionRecorder | null
+hub.startSession(label?: string): void
+hub.stopSession(): SessionSummary
+hub.exportSession(path: string): Promise<void>
 
-### `hub.clearEvents(): void`
+// Config
+hub.getConfig(): DaibugConfig
 
-Calls `ringBuffer.clear()`. No return value.
+// Storage events — new WebSocket message type
+// Extension sends: { type: "browser_storage", ... }
+// Hub handles same as browser_event but with source: "browser:storage"
 
-### `hub.getInteractions(limit?: number): InteractionEvent[]`
+// Tabs
+hub.getConnectedTabs(): TabInfo[]
+```
 
-Returns last `limit` items from the interactions ring buffer (capacity 200).
+Add `createHub` options:
 
-### `hub.onBrowserEvent(handler: (event: DaibugEvent) => void): () => void`
-
-Registers a listener that fires every time a new event is added to the ring buffer. Returns an unsubscribe function. Used by tool handlers that need to wait for specific events.
+```typescript
+interface HubOptions {
+  cmd: string;
+  httpPort?: number;
+  wsPort?: number;
+  config?: DaibugConfig; // if not provided, loads from .daibugrc in cwd
+  cwd?: string; // working directory for .daibugrc lookup
+}
+```
 
 ---
 
-## src/index.ts Changes
+## New HTTP API Endpoints
 
-Add `--mcp` flag:
+| Method | Path            | Description                                            |
+| ------ | --------------- | ------------------------------------------------------ |
+| GET    | /tabs           | Returns connected tab list                             |
+| GET    | /watch-rules    | Returns active watch rules                             |
+| GET    | /watched-events | Returns watched events buffer                          |
+| GET    | /config         | Returns active DaibugConfig                            |
+| GET    | /session        | Returns current session summary or `{ active: false }` |
 
+---
+
+## Complete MCP Tool List After Phase 4
+
+Phase 3 tools (unchanged): `get_events`, `get_network_log`, `snapshot_dom`, `get_component_state`, `evaluate_in_browser`, `replay_interactions`, `clear_events`
+
+Phase 4 additions:
+
+- Watch rules: `add_watch_rule`, `remove_watch_rule`, `list_watch_rules`, `get_watched_events`, `clear_watched_events`
+- Session: `start_session`, `stop_session`, `export_session`, `import_session`, `diff_sessions`, `get_session_summary`
+
+**Total: 18 MCP tools**
+
+---
+
+## TypeScript Types to Add to src/types.ts
+
+```typescript
+// Add to EventSource enum
+'browser:storage'
+
+// New interfaces
+interface WatchRule { ... }          // see above
+interface WatchConditions { ... }    // see above
+interface WatchedEvent { ... }       // see above
+interface DaibugSession { ... }      // see above
+interface SessionEnvironment { ... } // see above
+interface SessionSummary { ... }     // see above
+interface SessionDiff { ... }        // see above
+interface DaibugConfig { ... }       // see above
+interface StorageSnapshot { ... }    // see above
+interface TabInfo {
+  tabId: number;
+  url: string;
+  title: string;
+  connectedAt: number;
+}
+
+// ConsoleLevel type
+type ConsoleLevel = 'log' | 'debug' | 'warn' | 'error' | 'all'
 ```
-npx daibug dev --cmd "npm run dev" --mcp
-```
-
-When `--mcp` is present:
-
-1. Start the Hub normally
-2. Also start the MCP server (stdio)
-3. On SIGINT/SIGTERM: stop both Hub and MCP server before `process.exit(0)`
 
 ---
 
 ## Definition of Done
 
 ```bash
-bun test tests/phase3/
+bun test tests/phase4/
 ```
 
-All tests pass.
+All Phase 4 tests pass.
 
 ```bash
 bun test
 ```
 
-All Phase 1 + Phase 2 + Phase 3 non-E2E tests pass (136 + new phase 3 count).
+All Phase 1 + Phase 2 + Phase 3 + Phase 4 non-E2E tests pass.
 
 ```bash
 bun run typecheck
 ```
 
-Zero TypeScript errors. Zero `any` types in production code.
+Zero TypeScript errors. Zero `any` in production code.
 
 ### Quality Gates (from Roadmap)
 
-- [ ] Claude Code connects to daibug as an MCP server
-- [ ] All 7 tools are discoverable via `tools/list`
-- [ ] `get_events` returns events from a real browser session
-- [ ] `evaluate_in_browser` result returned within 500ms (under normal conditions)
-- [ ] Agent can observe a console error, trace it to a component via `get_component_state`, identify file and line
-- [ ] End-to-end test: deliberate bug introduced → agent identifies root cause without human input
+- [ ] User interaction sequence captured and available via `replay_interactions` tool
+- [ ] Debug session exported as `.daibug` file and re-imported correctly
+- [ ] `diff_sessions` correctly identifies where two sessions diverge
+- [ ] Agent can reconstruct the sequence of events that led to a specific error using session data
+- [ ] Watch rules fire correctly for matching network events
+- [ ] Console filter correctly drops events below the configured level
+- [ ] `.daibugrc` is loaded automatically when present in project root
+- [ ] Sensitive fields are redacted before entering the ring buffer
+- [ ] localStorage changes appear as `browser:storage` events
+- [ ] Multi-tab events are tagged with tabId and distinguishable in the event log
+- [ ] All 18 MCP tools are discoverable and callable
 - [ ] All tests pass
+
+### Closing Open Questions from Roadmap
+
+- **Port conflicts**: ✅ Resolved — auto-increment implemented in Phase 3
+- **Multi-tab support**: ✅ Resolved in this phase — all tabs captured, tagged with tabId
+- **Extension distribution**: Sideload only for Phase 4. Chrome Web Store is post-launch.
+- **Framework agnostic**: React covered. Vue/Svelte deferred to post-launch.
 
 ---
 
@@ -411,8 +764,10 @@ Zero TypeScript errors. Zero `any` types in production code.
 
 - TypeScript throughout. Zero `any` in production code.
 - Runtime: Bun.
-- Use `@modelcontextprotocol/sdk` — do not hand-roll MCP protocol.
-- MCP server must not crash the process on tool errors — return error content blocks instead.
-- `evaluate_in_browser` sandboxing is enforced server-side before sending to extension.
-- All Hub methods remain synchronous where they were synchronous. `onBrowserEvent` is the only new event-driven addition.
-- Interactions buffer is separate from the main ring buffer. It does not count toward the 500-event cap.
+- No new runtime dependencies — use only what is already in package.json.
+- The `.daibug` file format is version-stamped at `"1.0"`. Future versions must be backward compatible with 1.0 readers.
+- Redaction is irreversible — once an event is redacted, the original value is gone.
+- Session export must work even if the session recorder was never explicitly started (exports whatever is in the current ring buffer).
+- The `browser:storage` source must be added to the EventSource enum — the types.ts contract is the source of truth.
+- Watch rules loaded from `.daibugrc` get IDs assigned at load time, same format as runtime-added rules.
+- Console filter changes take effect immediately — the Hub sends a `set_console_filter` command to all connected extension clients when the filter changes.

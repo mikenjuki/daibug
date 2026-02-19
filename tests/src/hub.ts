@@ -1,23 +1,34 @@
 import { spawn, type ChildProcess } from "child_process";
 import {
   createServer,
-  type Server as HttpServer,
   type IncomingMessage,
+  type Server as HttpServer,
   type ServerResponse,
 } from "http";
 import { WebSocketServer, type WebSocket } from "ws";
-import { createEvent } from "./event";
-import { createRingBuffer } from "./ring-buffer";
+import { loadConfig, mergeConfig, DEFAULT_CONFIG } from "./config";
 import { createDetector, detectFramework } from "./detector";
+import { createEvent } from "./event";
+import { createRedactor } from "./redactor";
+import { createRingBuffer } from "./ring-buffer";
+import { createSessionRecorder, type SessionRecorder } from "./session";
+import { createWatchRuleEngine } from "./watch-rules";
 import type {
-  HubOptions,
-  HubInstance,
+  DaibugConfig,
   DaibugEvent,
-  InteractionEvent,
-  GetEventsResponse,
+  EventLevel,
   EventSource,
-  HubStatus,
+  GetEventsResponse,
+  HubInstance,
+  HubOptions,
   HubPorts,
+  HubStatus,
+  InteractionEvent,
+  SessionSummary,
+  TabInfo,
+  WatchRule,
+  WatchRuleEngine,
+  WatchedEvent,
 } from "./types";
 
 const URL_PATTERN = /https?:\/\//;
@@ -27,6 +38,18 @@ const START_DRAIN_POLL_MS = 25;
 const START_DRAIN_MAX_MS = 700;
 const REBIND_ATTEMPTS_PER_PORT = 5;
 const REBIND_DELAY_MS = 120;
+
+const VALID_EVENT_SOURCES = new Set<EventSource>([
+  "vite",
+  "next",
+  "devserver",
+  "browser:console",
+  "browser:network",
+  "browser:dom",
+  "browser:storage",
+]);
+
+const VALID_EVENT_LEVELS = new Set<EventLevel>(["info", "warn", "error", "debug"]);
 
 function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -55,27 +78,26 @@ async function bindHttpPort(
           server.listen(port, "127.0.0.1");
         });
         return { server, port };
-      } catch (err: unknown) {
+      } catch (error) {
         try {
           await new Promise<void>((resolve) => server.close(() => resolve()));
         } catch {
-          /* ignore */
+          /* ignore close errors */
         }
 
-        const code = (err as NodeJS.ErrnoException).code;
+        const code = (error as NodeJS.ErrnoException).code;
         if (code !== "EADDRINUSE") {
-          throw err;
+          throw error;
         }
 
         if (attempt < REBIND_ATTEMPTS_PER_PORT - 1) {
           await waitMs(REBIND_DELAY_MS);
-          continue;
         }
       }
     }
-
-    port++;
+    port += 1;
   }
+
   throw new Error(`Failed to bind HTTP server starting from port ${startPort}`);
 }
 
@@ -87,9 +109,10 @@ async function bindWsPort(
   let port = startPort;
   while (port <= 65535) {
     if (skipPorts.has(port)) {
-      port++;
+      port += 1;
       continue;
     }
+
     for (let attempt = 0; attempt < REBIND_ATTEMPTS_PER_PORT; attempt++) {
       try {
         const wss = await new Promise<WebSocketServer>((resolve, reject) => {
@@ -103,38 +126,76 @@ async function bindWsPort(
               resolve(server);
             },
           );
-          const onError = (err: Error) => {
+
+          const onError = (error: Error) => {
             if (settled) return;
             settled = true;
-            reject(err);
+            reject(error);
           };
+
           server.once("error", onError);
           server.on("connection", onConnection);
         });
-        return { wss, port };
-      } catch (err: unknown) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "EADDRINUSE") {
-          throw err;
-        }
 
+        return { wss, port };
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "EADDRINUSE") {
+          throw error;
+        }
         if (attempt < REBIND_ATTEMPTS_PER_PORT - 1) {
           await waitMs(REBIND_DELAY_MS);
-          continue;
         }
       }
     }
-    port++;
+
+    port += 1;
   }
+
   throw new Error(`Failed to bind WS server starting from port ${startPort}`);
 }
 
+function normalizeEventSource(input: unknown): EventSource | null {
+  if (typeof input !== "string") return null;
+  if (!VALID_EVENT_SOURCES.has(input as EventSource)) return null;
+  return input as EventSource;
+}
+
+function normalizeEventLevel(input: unknown): EventLevel | null {
+  if (typeof input !== "string") return null;
+  if (!VALID_EVENT_LEVELS.has(input as EventLevel)) return null;
+  return input as EventLevel;
+}
+
+function normalizePayload(input: unknown): Record<string, unknown> | null {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return null;
+  return input as Record<string, unknown>;
+}
+
+function toWatchSource(source: string | undefined): EventSource | undefined {
+  if (!source) return undefined;
+  const normalized = normalizeEventSource(source);
+  return normalized ?? undefined;
+}
+
+function loadActiveConfig(options: HubOptions): DaibugConfig {
+  if (!options.config) {
+    return loadConfig(options.cwd);
+  }
+  return mergeConfig(DEFAULT_CONFIG, options.config);
+}
+
 export function createHub(options: HubOptions): HubInstance {
-  const requestedHttpPort = options.httpPort ?? 5000;
-  const requestedWsPort = options.wsPort ?? 4999;
+  const activeConfig = loadActiveConfig(options);
+  const pushConsoleFilterOnConnect = options.config != null;
+  const requestedHttpPort = options.httpPort ?? activeConfig.hub.httpPort ?? 5000;
+  const requestedWsPort = options.wsPort ?? activeConfig.hub.wsPort ?? 4999;
+  const redactor = createRedactor(activeConfig.redact);
+
   const buffer = createRingBuffer<DaibugEvent>(500);
   const interactions = createRingBuffer<InteractionEvent>(200);
   const eventListeners: Array<(event: DaibugEvent) => void> = [];
+  const connectedTabs = new Map<number, TabInfo>();
   let interactionSeq = 0;
 
   let child: ChildProcess | null = null;
@@ -142,11 +203,14 @@ export function createHub(options: HubOptions): HubInstance {
   let wss: WebSocketServer | null = null;
   let started = false;
   let stopped = false;
-  let _devServerRunning = false;
+  let devServerRunning = false;
   let resolvedHttpPort = requestedHttpPort;
   let resolvedWsPort = requestedWsPort;
 
-  // Source detection
+  let watchRuleEngine: WatchRuleEngine;
+  let activeSessionRecorder: SessionRecorder | null = null;
+  let lastSessionRecorder: SessionRecorder | null = null;
+
   const detector = createDetector();
   const cmdHint = detectFramework(options.cmd);
   if (cmdHint) {
@@ -157,55 +221,24 @@ export function createHub(options: HubOptions): HubInstance {
     return detector.lockedSource;
   }
 
-  /**
-   * Classify a line of dev server output.
-   *
-   * Uses the stateful detector which locks once a framework is identified.
-   * When the detector returns "devserver" (no match, no lock):
-   *   - If the line contains a URL, it's a real dev server → lock "devserver"
-   *   - Otherwise, fall back to "vite" for backward compatibility with Phase 1
-   */
   function classifyLine(line: string): EventSource {
     const result = detector.classifyOutput(line);
     if (result !== "devserver") return result;
 
-    // detector returned "devserver" — check if locked to a known source
     if (detector.lockedSource && detector.lockedSource !== "devserver") {
       return detector.lockedSource;
     }
 
-    // Already locked to "devserver" from a previous URL line
     if (detector.lockedSource === "devserver") {
       return "devserver";
     }
 
-    // No lock — check if this line looks like real dev server output
     if (URL_PATTERN.test(line)) {
       detector.setLocked("devserver");
       return "devserver";
     }
 
-    // Truly generic output — backward compat with Phase 1
     return "vite";
-  }
-
-  function addEvent(event: DaibugEvent): void {
-    buffer.push(event);
-    if (wss) {
-      const msg = JSON.stringify(event);
-      for (const client of wss.clients) {
-        if (client.readyState === 1) {
-          client.send(msg);
-        }
-      }
-    }
-    for (const listener of eventListeners) {
-      try {
-        listener(event);
-      } catch {
-        /* listener errors should not crash the hub */
-      }
-    }
   }
 
   function readBody(req: IncomingMessage): Promise<string> {
@@ -215,6 +248,85 @@ export function createHub(options: HubOptions): HubInstance {
       req.on("end", () => resolve(Buffer.concat(chunks).toString()));
       req.on("error", reject);
     });
+  }
+
+  function updateConnectedTabFromPayload(payload: Record<string, unknown>): void {
+    const tabId = payload.tabId;
+    if (typeof tabId !== "number") return;
+
+    const existing = connectedTabs.get(tabId);
+    const url =
+      typeof payload.tabUrl === "string"
+        ? payload.tabUrl
+        : typeof payload.url === "string"
+          ? payload.url
+          : existing?.url ?? "";
+    const title =
+      typeof payload.tabTitle === "string"
+        ? payload.tabTitle
+        : existing?.title ?? "";
+
+    connectedTabs.set(tabId, {
+      tabId,
+      url,
+      title,
+      connectedAt: existing?.connectedAt ?? Date.now(),
+    });
+  }
+
+  function upsertConnectedTab(tabId: number, url: string, title: string): void {
+    const existing = connectedTabs.get(tabId);
+    connectedTabs.set(tabId, {
+      tabId,
+      url,
+      title,
+      connectedAt: existing?.connectedAt ?? Date.now(),
+    });
+  }
+
+  function addEvent(event: DaibugEvent): void {
+    buffer.push(event);
+
+    if (wss) {
+      const message = JSON.stringify(event);
+      for (const client of wss.clients) {
+        if (client.readyState === 1) {
+          client.send(message);
+        }
+      }
+    }
+
+    for (const listener of eventListeners) {
+      try {
+        listener(event);
+      } catch {
+        /* listener failures must not crash the hub */
+      }
+    }
+  }
+
+  function ingestEvent(
+    source: EventSource,
+    level: EventLevel,
+    payload: Record<string, unknown>,
+  ): void {
+    updateConnectedTabFromPayload(payload);
+    const event = createEvent(source, level, payload);
+    const redactedEvent = redactor.redactEvent(event);
+    addEvent(redactedEvent);
+  }
+
+  function createEmptySummary(): SessionSummary {
+    return {
+      totalEvents: 0,
+      errorCount: 0,
+      warnCount: 0,
+      networkRequests: 0,
+      failedRequests: 0,
+      interactionCount: 0,
+      duration: 0,
+      topErrors: [],
+    };
   }
 
   async function handleRequest(
@@ -234,23 +346,26 @@ export function createHub(options: HubOptions): HubInstance {
 
       const sourceFilter = url.searchParams.get("source");
       if (sourceFilter) {
-        events = events.filter((e) => e.source === sourceFilter);
+        events = events.filter((event) => event.source === sourceFilter);
       }
 
       const levelFilter = url.searchParams.get("level");
       if (levelFilter) {
-        events = events.filter((e) => e.level === levelFilter);
+        events = events.filter((event) => event.level === levelFilter);
       }
 
       const limit = url.searchParams.get("limit");
       if (limit) {
-        const n = parseInt(limit, 10);
-        if (!isNaN(n) && n > 0) {
-          events = events.slice(-n);
+        const parsedLimit = Number.parseInt(limit, 10);
+        if (!Number.isNaN(parsedLimit) && parsedLimit > 0) {
+          events = events.slice(-parsedLimit);
         }
       }
 
-      const body: GetEventsResponse = { events, total: events.length };
+      const body: GetEventsResponse = {
+        events,
+        total: events.length,
+      };
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
       return;
@@ -265,9 +380,10 @@ export function createHub(options: HubOptions): HubInstance {
 
       const status: HubStatus = {
         connectedClients: wss ? wss.clients.size : 0,
-        isDevServerRunning: _devServerRunning,
+        isDevServerRunning: devServerRunning,
         detectedFramework: getDetectedFramework(),
       };
+
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(status));
       return;
@@ -289,6 +405,84 @@ export function createHub(options: HubOptions): HubInstance {
       return;
     }
 
+    if (url.pathname === "/tabs") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ tabs: Array.from(connectedTabs.values()) }));
+      return;
+    }
+
+    if (url.pathname === "/watch-rules") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ rules: watchRuleEngine.listRules() }));
+      return;
+    }
+
+    if (url.pathname === "/watched-events") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ events: watchRuleEngine.getWatchedEvents(200) }));
+      return;
+    }
+
+    if (url.pathname === "/config") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(activeConfig));
+      return;
+    }
+
+    if (url.pathname === "/session") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+
+      if (activeSessionRecorder) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            active: true,
+            summary: activeSessionRecorder.getSnapshot().summary,
+          }),
+        );
+        return;
+      }
+
+      if (lastSessionRecorder) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            active: false,
+            summary: lastSessionRecorder.getSnapshot().summary,
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ active: false }));
+      return;
+    }
+
     if (url.pathname === "/command") {
       if (req.method !== "POST") {
         res.writeHead(405, { "Content-Type": "application/json" });
@@ -298,21 +492,22 @@ export function createHub(options: HubOptions): HubInstance {
 
       try {
         const body = await readBody(req);
-        const parsed = JSON.parse(body);
+        const parsed = JSON.parse(body) as { command?: unknown };
         const command = parsed.command;
-
         if (command !== "snapshot_dom" && command !== "capture_react") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Invalid command" }));
           return;
         }
 
-        // Broadcast command to all connected WS clients
         if (wss) {
-          const msg = JSON.stringify({ type: "command", command });
+          const commandMessage = JSON.stringify({
+            type: "command",
+            command,
+          });
           for (const client of wss.clients) {
             if (client.readyState === 1) {
-              client.send(msg);
+              client.send(commandMessage);
             }
           }
         }
@@ -330,44 +525,64 @@ export function createHub(options: HubOptions): HubInstance {
     res.end(JSON.stringify({ error: "Not found" }));
   }
 
-  function handleWsMessage(data: string): void {
+  function handleWsMessage(rawData: string): void {
     try {
-      const msg = JSON.parse(data);
+      const msg = JSON.parse(rawData) as Record<string, unknown>;
 
-      if (msg.type === "browser_event" && msg.source && msg.level && msg.payload) {
-        const event = createEvent(msg.source, msg.level, msg.payload);
-        addEvent(event);
+      if (msg.type === "browser_tab_info") {
+        const tabId = msg.tabId;
+        const tabUrl = msg.tabUrl;
+        const tabTitle = msg.tabTitle;
+        if (
+          typeof tabId === "number" &&
+          typeof tabUrl === "string" &&
+          typeof tabTitle === "string"
+        ) {
+          upsertConnectedTab(tabId, tabUrl, tabTitle);
+        }
         return;
       }
 
       if (msg.type === "browser_interaction") {
-        interactionSeq++;
+        interactionSeq += 1;
         const interaction: InteractionEvent = {
           id: `int_${Date.now()}_${String(interactionSeq).padStart(3, "0")}`,
           ts: Date.now(),
-          type: msg.interactionType ?? "unknown",
-          ...(msg.target != null ? { target: msg.target } : {}),
-          ...(msg.value != null ? { value: msg.value } : {}),
-          ...(msg.url != null ? { url: msg.url } : {}),
-          ...(msg.x != null ? { x: msg.x } : {}),
-          ...(msg.y != null ? { y: msg.y } : {}),
+          type: typeof msg.interactionType === "string" ? msg.interactionType : "unknown",
+          ...(typeof msg.target === "string" ? { target: msg.target } : {}),
+          ...(typeof msg.value === "string" ? { value: msg.value } : {}),
+          ...(typeof msg.url === "string" ? { url: msg.url } : {}),
+          ...(typeof msg.x === "number" ? { x: msg.x } : {}),
+          ...(typeof msg.y === "number" ? { y: msg.y } : {}),
         };
         interactions.push(interaction);
         return;
       }
 
-      // Old format: { source, level, payload } without type field
-      if (
-        msg.source &&
-        msg.level &&
-        msg.payload &&
-        typeof msg.payload === "object"
-      ) {
-        const event = createEvent(msg.source, msg.level, msg.payload);
-        addEvent(event);
+      if (msg.type === "browser_storage") {
+        const payload = normalizePayload(msg.payload ?? msg);
+        if (!payload) return;
+        ingestEvent("browser:storage", "info", payload);
+        return;
       }
+
+      if (msg.type === "browser_event") {
+        const source = normalizeEventSource(msg.source);
+        const level = normalizeEventLevel(msg.level);
+        const payload = normalizePayload(msg.payload);
+        if (!source || !level || !payload) return;
+        ingestEvent(source, level, payload);
+        return;
+      }
+
+      // Backward-compatible payload format without "type"
+      const source = normalizeEventSource(msg.source);
+      const level = normalizeEventLevel(msg.level);
+      const payload = normalizePayload(msg.payload);
+      if (!source || !level || !payload) return;
+      ingestEvent(source, level, payload);
     } catch {
-      // Ignore malformed messages
+      /* ignore malformed WS payloads */
     }
   }
 
@@ -390,16 +605,24 @@ export function createHub(options: HubOptions): HubInstance {
           });
         });
 
-      // Start HTTP first so /status and /events are available before child output.
       const httpResult = await bindHttpPort(buildHttpServer, requestedHttpPort);
       httpServer = httpResult.server;
       resolvedHttpPort = httpResult.port;
 
-      // Then start WebSocket server, skipping the HTTP port to avoid collisions.
       const wsResult = await bindWsPort(
         requestedWsPort,
         new Set([resolvedHttpPort]),
         (ws: WebSocket) => {
+          if (pushConsoleFilterOnConnect) {
+            ws.send(
+              JSON.stringify({
+                type: "command",
+                command: "set_console_filter",
+                include: activeConfig.console.include,
+              }),
+            );
+          }
+
           ws.on("message", (data) => {
             handleWsMessage(data.toString());
           });
@@ -408,52 +631,52 @@ export function createHub(options: HubOptions): HubInstance {
       wss = wsResult.wss;
       resolvedWsPort = wsResult.port;
 
-      // Spawn child process after listeners are live to avoid startup races.
       child = spawn(options.cmd, {
         shell: true,
         stdio: ["inherit", "pipe", "pipe"],
       });
-      _devServerRunning = true;
+      devServerRunning = true;
 
       child.stdout?.on("data", (data: Buffer) => {
         const message = data.toString().trim();
-        if (message) {
-          const source = classifyLine(message);
-          addEvent(createEvent(source, "info", { message }));
-        }
+        if (!message) return;
+        const source = classifyLine(message);
+        ingestEvent(source, "info", { message });
       });
 
       child.stderr?.on("data", (data: Buffer) => {
         const message = data.toString().trim();
-        if (message) {
-          const source = classifyLine(message);
-          addEvent(createEvent(source, "warn", { message }));
-        }
+        if (!message) return;
+        const source = classifyLine(message);
+        ingestEvent(source, "warn", { message });
       });
 
-      child.on("error", (err: Error) => {
-        _devServerRunning = false;
+      child.on("error", (error: Error) => {
+        devServerRunning = false;
         const source = getDetectedFramework() ?? "devserver";
-        addEvent(
-          createEvent(source, "error", { message: err.message, exitCode: 1 }),
-        );
+        ingestEvent(source, "error", {
+          message: error.message,
+          exitCode: 1,
+        });
       });
 
       child.on("exit", (code: number | null) => {
-        _devServerRunning = false;
+        devServerRunning = false;
         if (code !== null && code !== 0) {
           const source = getDetectedFramework() ?? "devserver";
-          addEvent(createEvent(source, "error", { exitCode: code }));
+          ingestEvent(source, "error", { exitCode: code });
         }
       });
 
-      // Keep start() deterministic for existing tests that assert immediate
-      // startup output is visible right after start() resolves.
+      if (activeConfig.session.autoStart) {
+        instance.startSession("auto");
+      }
+
       const drainStartedAt = Date.now();
       while (Date.now() - drainStartedAt < START_DRAIN_MAX_MS) {
         const hasStartupOutput = buffer
           .toArray()
-          .some((e) => typeof e.payload.message === "string");
+          .some((event) => typeof event.payload.message === "string");
         if (hasStartupOutput) break;
         await waitMs(START_DRAIN_POLL_MS);
       }
@@ -468,10 +691,16 @@ export function createHub(options: HubOptions): HubInstance {
       }
       stopped = true;
 
-      // 1) Close WS server first with a bounded wait.
+      if (activeSessionRecorder) {
+        activeSessionRecorder.stop();
+        lastSessionRecorder = activeSessionRecorder;
+        activeSessionRecorder = null;
+      }
+
       if (wss) {
         const server = wss;
         wss = null;
+
         await new Promise<void>((resolve) => {
           let settled = false;
           const finish = () => {
@@ -480,9 +709,7 @@ export function createHub(options: HubOptions): HubInstance {
             clearTimeout(timer);
             resolve();
           };
-          const timer = setTimeout(() => {
-            finish();
-          }, SERVER_CLOSE_TIMEOUT_MS);
+          const timer = setTimeout(finish, SERVER_CLOSE_TIMEOUT_MS);
 
           for (const client of server.clients) {
             try {
@@ -500,10 +727,10 @@ export function createHub(options: HubOptions): HubInstance {
         });
       }
 
-      // 2) Close HTTP server with a bounded wait.
       if (httpServer) {
         const server = httpServer;
         httpServer = null;
+
         await new Promise<void>((resolve) => {
           let settled = false;
           const finish = () => {
@@ -512,9 +739,7 @@ export function createHub(options: HubOptions): HubInstance {
             clearTimeout(timer);
             resolve();
           };
-          const timer = setTimeout(() => {
-            finish();
-          }, SERVER_CLOSE_TIMEOUT_MS);
+          const timer = setTimeout(finish, SERVER_CLOSE_TIMEOUT_MS);
 
           try {
             server.close(() => finish());
@@ -524,12 +749,11 @@ export function createHub(options: HubOptions): HubInstance {
         });
       }
 
-      // 3) Stop child process.
       if (child) {
         const proc = child;
         child = null;
 
-        if (_devServerRunning && proc.exitCode === null) {
+        if (devServerRunning && proc.exitCode === null) {
           await new Promise<void>((resolve) => {
             let settled = false;
             const finish = () => {
@@ -548,14 +772,12 @@ export function createHub(options: HubOptions): HubInstance {
                   proc.kill("SIGKILL");
                 }
               } catch {
-                /* already dead */
+                /* already gone */
               }
               finish();
             }, CHILD_STOP_TIMEOUT_MS);
 
-            proc.once("exit", () => {
-              finish();
-            });
+            proc.once("exit", () => finish());
 
             try {
               if (process.platform === "win32") {
@@ -576,7 +798,7 @@ export function createHub(options: HubOptions): HubInstance {
         }
       }
 
-      _devServerRunning = false;
+      devServerRunning = false;
     },
 
     getEvents(): DaibugEvent[] {
@@ -584,7 +806,7 @@ export function createHub(options: HubOptions): HubInstance {
     },
 
     get isDevServerRunning(): boolean {
-      return _devServerRunning;
+      return devServerRunning;
     },
 
     get httpPort(): number {
@@ -610,32 +832,134 @@ export function createHub(options: HubOptions): HubInstance {
     onBrowserEvent(handler: (event: DaibugEvent) => void): () => void {
       eventListeners.push(handler);
 
-      // Replay currently buffered events so late subscribers can still observe
-      // startup output that arrived just before registration.
       for (const event of buffer.toArray()) {
         try {
           handler(event);
         } catch {
-          /* listener errors should not crash the hub */
+          /* listener failures must not crash the hub */
         }
       }
 
       return () => {
-        const idx = eventListeners.indexOf(handler);
-        if (idx !== -1) eventListeners.splice(idx, 1);
+        const index = eventListeners.indexOf(handler);
+        if (index !== -1) {
+          eventListeners.splice(index, 1);
+        }
       };
     },
 
     broadcastCommand(command: Record<string, unknown>): void {
       if (!wss) return;
-      const msg = JSON.stringify(command);
+      const message = JSON.stringify(command);
       for (const client of wss.clients) {
         if (client.readyState === 1) {
-          client.send(msg);
+          client.send(message);
         }
       }
     },
+
+    getWatchRuleEngine(): WatchRuleEngine {
+      return watchRuleEngine;
+    },
+
+    getWatchedEvents(limit?: number): WatchedEvent[] {
+      return watchRuleEngine.getWatchedEvents(limit);
+    },
+
+    getSessionRecorder(): SessionRecorder | null {
+      return activeSessionRecorder;
+    },
+
+    startSession(_label?: string): void {
+      if (activeSessionRecorder) {
+        activeSessionRecorder.stop();
+        lastSessionRecorder = activeSessionRecorder;
+        activeSessionRecorder = null;
+      }
+
+      instance.clearEvents();
+      const recorder = createSessionRecorder(instance, activeConfig);
+      recorder.start();
+      activeSessionRecorder = recorder;
+      lastSessionRecorder = recorder;
+    },
+
+    stopSession(): SessionSummary {
+      if (activeSessionRecorder) {
+        activeSessionRecorder.stop();
+        const summary = activeSessionRecorder.getSnapshot().summary;
+        lastSessionRecorder = activeSessionRecorder;
+        activeSessionRecorder = null;
+        return summary;
+      }
+
+      if (lastSessionRecorder) {
+        return lastSessionRecorder.getSnapshot().summary;
+      }
+
+      return createEmptySummary();
+    },
+
+    async exportSession(filePath: string): Promise<void> {
+      let recorder = activeSessionRecorder ?? lastSessionRecorder;
+      if (!recorder) {
+        recorder = createSessionRecorder(instance, activeConfig);
+        recorder.start();
+        recorder.stop();
+        lastSessionRecorder = recorder;
+      }
+      await recorder.export(filePath);
+    },
+
+    getConfig(): DaibugConfig {
+      return activeConfig;
+    },
+
+    getConnectedTabs(): TabInfo[] {
+      return Array.from(connectedTabs.values());
+    },
   };
+
+  watchRuleEngine = createWatchRuleEngine(instance);
+
+  for (const configRule of activeConfig.watch) {
+    if (typeof configRule.label !== "string" || configRule.label.length === 0) {
+      continue;
+    }
+
+    const levels = Array.isArray(configRule.levels)
+      ? configRule.levels.filter((level): level is EventLevel =>
+          VALID_EVENT_LEVELS.has(level as EventLevel),
+        )
+      : undefined;
+
+    const conditions = {
+      ...(Array.isArray(configRule.statusCodes) && configRule.statusCodes.length > 0
+        ? { statusCodes: [...configRule.statusCodes] }
+        : {}),
+      ...(typeof configRule.urlPattern === "string" && configRule.urlPattern.length > 0
+        ? { urlPattern: configRule.urlPattern }
+        : {}),
+      ...(Array.isArray(configRule.methods) && configRule.methods.length > 0
+        ? { methods: [...configRule.methods] }
+        : {}),
+      ...(levels && levels.length > 0 ? { levels } : {}),
+      ...(typeof configRule.messageContains === "string" &&
+      configRule.messageContains.length > 0
+        ? { messageContains: configRule.messageContains }
+        : {}),
+    };
+
+    if (Object.keys(conditions).length === 0) {
+      continue;
+    }
+
+    watchRuleEngine.addRule({
+      label: configRule.label,
+      source: toWatchSource(configRule.source),
+      conditions,
+    } as Omit<WatchRule, "id" | "createdAt" | "active">);
+  }
 
   return instance;
 }

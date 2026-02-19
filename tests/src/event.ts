@@ -7,6 +7,7 @@ const VALID_SOURCES: ReadonlySet<string> = new Set([
   "browser:console",
   "browser:network",
   "browser:dom",
+  "browser:storage",
 ]);
 
 const VALID_LEVELS: ReadonlySet<string> = new Set([
