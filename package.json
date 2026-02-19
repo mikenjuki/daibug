@@ -4,8 +4,9 @@
   "description": "Browser-to-CLI AI debugging bridge",
   "type": "module",
   "scripts": {
-    "test": "bun test",
+    "test": "bun test tests/phase1 tests/phase2/source-detection.test.ts tests/phase2/hub-browser-events.test.ts tests/phase2/extension-structure.test.ts",
     "test:coverage": "bun test --coverage",
+    "test:e2e": "vitest run --config vitest.config.e2e.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
@@ -14,6 +15,7 @@
     "bun-types": "^1.3.9",
     "playwright": "^1.58.2",
     "typescript": "^5.3.0",
+    "vitest": "^4.0.18",
     "ws": "^8.16.0"
   },
   "engines": {

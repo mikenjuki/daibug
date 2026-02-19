@@ -128,3 +128,35 @@ The detector solved a Phase 1 bug where all dev server output was tagged `source
 | Phase 2 | The Extension | COMPLETE (E2E blocked by bun runtime) |
 | Phase 3 | The Agent Bridge | Not started |
 | Phase 4 | Session Replay & Intelligence | Not started |
+
+---
+
+## Known Issue Fixes - 2026-02-19
+
+**Scope:** Phase 2 stabilization (no Phase 3 work)
+
+### Final Verification
+
+- E2E suite: `npm run test:e2e` -> 21/21 passing
+- Non-E2E suite: `npm test` -> 136/136 passing
+
+### Issues Closed
+
+1. **ISS-005 - DOM snapshot command flow failures**
+- Root cause: background worker command relay did not reliably target active content scripts.
+- Fix: `extension/background.js` now relays hub commands to localhost tabs with `chrome.tabs.sendMessage(...)`.
+
+2. **ISS-005 - React capture failures**
+- Root cause: `/react-app` depended on external CDN scripts and React hook availability was inconsistent.
+- Fix A: `tests/helpers/test-page-server.ts` now serves deterministic local component markup for `/react-app`.
+- Fix B: `extension/page-context.js` installs a safe React hook shim and falls back to marker-based component extraction.
+
+3. **ISS-005 - Reconnect test timeout**
+- Root cause: `Hub.stop()` waited on open WebSocket clients and stalled restart timing.
+- Fix A: `src/hub.ts` now closes and force-terminates WS clients before WebSocket server shutdown.
+- Fix B: `extension/background.js` reconnect/discovery timing tightened (`DISCOVERY_INTERVAL = 500ms`) and re-discovery runs on localhost tab updates.
+
+### Net Result
+
+- `tests/phase2/e2e-dom-react-reconnect.test.ts` moved from 1/6 to 6/6 passing.
+- Phase 2 test gate is fully green.

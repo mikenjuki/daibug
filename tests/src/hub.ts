@@ -337,8 +337,32 @@ export function createHub(options: HubOptions): HubInstance {
 
       // Close WebSocket server
       if (wss) {
+        const server = wss;
         await new Promise<void>((resolve) => {
-          wss!.close(() => resolve());
+          // ws.Server.close() waits for clients to disconnect. Explicitly close
+          // and then force-terminate stragglers so stop() cannot hang.
+          for (const client of server.clients) {
+            try {
+              client.close();
+            } catch {
+              /* ignore */
+            }
+          }
+
+          const forceTerminateTimer = setTimeout(() => {
+            for (const client of server.clients) {
+              try {
+                client.terminate();
+              } catch {
+                /* ignore */
+              }
+            }
+          }, 300);
+
+          server.close(() => {
+            clearTimeout(forceTerminateTimer);
+            resolve();
+          });
         });
         wss = null;
       }

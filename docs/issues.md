@@ -1,38 +1,65 @@
-# Daibug — Known Issues
+# Daibug - Known Issues
+
+Last updated: 2026-02-19
 
 ---
 
-## ISS-001: bun + Playwright hangs on Windows
+## Open Issues
 
-**Status:** Open
-**Severity:** Low (test infrastructure only — no product impact)
-**Discovered:** 2026-02-19 (Phase 2)
-**Affects:** 3 E2E test files (`e2e-console.test.ts`, `e2e-network.test.ts`, `e2e-dom-react-reconnect.test.ts`)
+None right now for Phase 2.
 
-### Description
+Validation status:
+- `npm run test:e2e` -> 21/21 passing
+- `npm test` -> 136/136 passing
 
-Any Playwright browser launch (`chromium.launch()`, `chromium.launchPersistentContext()`) hangs indefinitely when called from bun 1.3.9 on Windows. The same calls work instantly under node.
+---
 
-This is not specific to extensions or persistent contexts — even a bare `chromium.launch()` with no arguments hangs. Root cause is bun's child_process pipe/IPC handling, which doesn't match what Playwright's browser process management expects.
+## Recently Resolved Issues
 
-### Product Impact
+### ISS-001: bun + Playwright hang on Windows
 
-None. Daibug's runtime (Hub, Extension) does not use Playwright. This only affects the automated E2E test suite.
+Status: Resolved (workaround kept in place)
 
-The 49 non-E2E Phase 2 tests pass and cover all source detection, hub extensions, and extension structure logic. The E2E tests verify the full browser-to-hub pipeline end-to-end.
+Fix summary:
+- E2E runs on Node + Vitest (`npm run test:e2e`)
+- Non-E2E stays on Bun (`npm test`)
+- Compatibility files retained: `vitest.config.e2e.ts`, `e2e-setup.ts`, `playwright-shim.ts`
 
-### Reproduction
+### ISS-002: Extension hardcoded Hub WebSocket port
 
-```bash
-# Hangs (bun)
-bun -e "const { chromium } = require('playwright'); chromium.launch().then(b => { console.log('ok'); b.close(); })"
+Status: Resolved
 
-# Works (node)
-node -e "const { chromium } = require('playwright'); chromium.launch().then(b => { console.log('ok'); b.close(); })"
-```
+Fix summary:
+- `extension/background.js` uses multi-port discovery for `[4999, 4850, 4860, 4870, 4875]`
+- Events broadcast to all connected hubs
 
-### Workarounds
+### ISS-003: Extension blocked by Playwright `channel: "chrome"` and headless mode
 
-1. **Run E2E tests via node** — use a node-compatible test runner (vitest, jest) for the 3 E2E files only
-2. **Run E2E in CI on Linux** — bun + Playwright may work on non-Windows platforms
-3. **Wait for bun fix** — monitor bun releases for child_process improvements
+Status: Resolved
+
+Fix summary:
+- `playwright-shim.ts` removes `channel`, forces headed mode, waits for service worker readiness
+
+### ISS-004: CSP blocks inline script injection from content scripts
+
+Status: Resolved
+
+Fix summary:
+- Moved injected logic to `extension/page-context.js`
+- `extension/content.js` injects via `script.src = chrome.runtime.getURL("page-context.js")`
+- `extension/manifest.json` exposes `page-context.js` via `web_accessible_resources`
+
+### ISS-005: 5 failures in `e2e-dom-react-reconnect.test.ts`
+
+Status: Resolved
+
+Final fixes:
+- Hub command relay now targets active localhost tabs with `chrome.tabs.sendMessage(...)` in `extension/background.js`
+- Discovery/reconnect tightened (`DISCOVERY_INTERVAL = 500ms`) and re-discovery triggered on localhost navigation
+- React capture made resilient in `extension/page-context.js`:
+  - installs a safe React DevTools hook shim when missing
+  - attempts fiber root traversal first
+  - falls back to marker-based component extraction (`data-daibug-component`)
+- `/react-app` test page no longer depends on CDN scripts; it serves deterministic local markup in `tests/helpers/test-page-server.ts`
+- Hub shutdown now closes/terminates WS clients before server close in `src/hub.ts`, preventing reconnect test stalls
+

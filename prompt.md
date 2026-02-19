@@ -1,321 +1,418 @@
-# Daibug — Phase 2 Build Prompt
+# Daibug — Phase 3 Implementation Contract
 
-### Instructions for the AI Coding Agent
+## The Agent Bridge
 
----
-
-## Context
-
-Phase 1 is complete. 87/87 tests pass. The Hub is built and verified against a real Next.js project (Fununu). Read `docs/progress.md` before starting — it contains lessons learned that directly affect this phase.
-
-Your job is Phase 2: the browser extension and the source detection fix.
-
-Phase 2 is done when every test in `tests/phase2/` passes.
+This document tells the AI agent exactly what to build so the tests pass.
+Do not change the tests. Change the implementation to match them.
 
 ---
 
-## What Phase 1 Revealed (Read This First)
+## Before You Write a Single Line of Code
 
-The Phase 1 smoke test against a real Next.js project found that **all dev server output was tagged `source: "vite"` regardless of the actual framework**. This is a bug that must be fixed as part of Phase 2.
+Read these files in full:
 
-The fix is a new module `src/detector.ts` that:
+- `docs/PROJECT_INTELLIGENCE.md`
+- `docs/ROADMAP.md`
+- `progress.md`
+- `summary.md`
 
-1. Detects the framework from the command string when possible (e.g. `next dev` → `next`)
-2. Detects the framework from output patterns (e.g. `▲ Next.js` in stdout → `next`)
-3. Falls back to `devserver` for unknown frameworks
-
-`source: "vite"` should only be used when Vite is actually detected. `source: "devserver"` is the new fallback.
+Phase 1 (Hub) and Phase 2 (Extension) are complete. 87 + 49 non-E2E tests pass. Do not touch any existing `src/` files, test files, or extension files unless this contract explicitly requires it.
 
 ---
 
-## Updated Types
+## The Rule
 
-`src/types.ts` must be updated to add `devserver` as a valid EventSource. This is the only change permitted to types.ts.
+Tests are already written. Run them first:
 
-```typescript
-export type EventSource =
-  | "vite"
-  | "next"
-  | "devserver" // ← ADD THIS
-  | "browser:console"
-  | "browser:network"
-  | "browser:dom";
+```bash
+bun test tests/phase3/
 ```
 
-Also add a new HTTP endpoint shape and a command shape for Phase 2:
-
-```typescript
-export interface HubStatus {
-  connectedClients: number;
-  isDevServerRunning: boolean;
-  detectedFramework: EventSource | null;
-}
-
-export interface HubCommand {
-  command: "snapshot_dom" | "capture_react";
-}
-```
+Every test will fail. Your job is to make them all pass by building the implementation. Never modify a test file to make it pass — fix the implementation.
 
 ---
 
-## What Already Exists (Do Not Touch)
+## What Phase 3 Is
+
+Phase 3 adds an MCP (Model Context Protocol) server to the Hub. Claude Code, Gemini CLI, or any MCP-compatible agent connects to Daibug as a tool provider and gets read/write access to the live browser session.
+
+The Hub already has two interfaces:
+
+- HTTP on `127.0.0.1:5000`
+- WebSocket on `127.0.0.1:4999`
+
+Phase 3 adds a third: an MCP server exposed over **stdio**, which is how Claude Code and other CLI agents communicate with MCP servers.
+
+---
+
+## New Files to Create
 
 ```
 daibug/
-├── docs/
-│   ├── ROADMAP.md
-│   ├── IMPLEMENTATION_CONTRACT.md
-│   ├── PHASE2_BUILD_PROMPT.md        ← this file
-│   └── progress.md
-├── tests/
-│   ├── helpers/
-│   │   ├── cmd.ts                    ← cross-platform command helpers
-│   │   └── test-page-server.ts       ← Bun HTTP server for Playwright tests
-│   ├── phase1/                       ← do not touch
-│   └── phase2/
-│       ├── source-detection.test.ts
-│       ├── hub-browser-events.test.ts
-│       ├── extension-structure.test.ts
-│       ├── e2e-console.test.ts
-│       ├── e2e-network.test.ts
-│       └── e2e-dom-react-reconnect.test.ts
-└── src/
-    ├── types.ts          ← update ONLY to add devserver + new interfaces
-    ├── event.ts          ← do not touch
-    ├── ring-buffer.ts    ← do not touch
-    ├── hub.ts            ← extend (do not break Phase 1 behavior)
-    └── index.ts          ← do not touch
+├── src/
+│   ├── mcp-server.ts         ← MCP server: wires tools to the Hub instance
+│   └── mcp-tools.ts          ← Tool definitions, input schemas, and handlers
+└── tests/
+    └── phase3/
+        ├── mcp-tools.test.ts
+        ├── mcp-server.test.ts
+        ├── mcp-evaluate.test.ts
+        └── mcp-integration.test.ts   ← requires running Hub + mock extension
 ```
 
-**Never modify test files. Never break Phase 1 tests. Run `bun test tests/phase1/` after every significant change to confirm nothing regressed.**
+You will also need to modify:
+
+- `src/hub.ts` — add `evaluateInBrowser()` method and interaction replay buffer
+- `src/hub.ts` — add `getNetworkLog()` cursor-based method
+- `src/types.ts` — add `McpServerOptions`, `EvaluateRequest`, `EvaluateResponse` types
+- `src/index.ts` — add `--mcp` flag to start the MCP server alongside the Hub
+- `package.json` — add `@modelcontextprotocol/sdk` dependency
 
 ---
 
-## What You Must Build
+## Dependency
 
-### 1. `src/detector.ts` (new file)
+Install the official MCP SDK:
 
-Exports two functions:
+```bash
+bun add @modelcontextprotocol/sdk
+```
+
+Do not implement the MCP protocol from scratch. Use the SDK.
+
+---
+
+## MCP Protocol Basics
+
+MCP uses JSON-RPC 2.0 over stdio. The server reads newline-delimited JSON from stdin, writes newline-delimited JSON to stdout.
+
+```json
+// Client lists tools
+{ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }
+
+// Server responds
+{ "jsonrpc": "2.0", "id": 1, "result": { "tools": [ ...tool definitions... ] } }
+
+// Client calls a tool
+{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "get_events", "arguments": { "limit": 10 } } }
+
+// Server responds
+{ "jsonrpc": "2.0", "id": 2, "result": { "content": [{ "type": "text", "text": "[ ...events... ]" }] } }
+```
+
+All tool results must be returned as `content` arrays with `{ "type": "text", "text": string }` blocks. Serialize objects as JSON strings.
+
+---
+
+## src/mcp-tools.ts
+
+Export a single factory function:
 
 ```typescript
-// Detect framework from the command string. Returns null if ambiguous.
-export function detectFramework(cmd: string): EventSource | null;
-
-// Classify a single line of output. Always returns a source — never null.
-export function classifyOutput(line: string): EventSource;
+export function createMcpTools(hub: HubInstance): McpTool[];
 ```
 
-Detection rules:
+Each tool is an object with:
 
-- Command contains `next` (case-insensitive) → `'next'`
-- Command contains `vite` (case-insensitive) → `'vite'`
-- Command is ambiguous (`bun run dev`, `npm run dev`) → `null`
-- Output contains `Next.js`, `▲ Next.js`, `next dev`, `Turbopack` → `'next'`
-- Output contains `VITE`, `vite` (as a word boundary), `➜  Local:` → `'vite'`
-- Anything else → `'devserver'`
+- `name: string`
+- `description: string`
+- `inputSchema: JSONSchema`
+- `handler(args: unknown): Promise<McpToolResult>`
 
-Once a framework is positively identified from output, the detector should lock in that source for subsequent ambiguous lines. (e.g. after seeing `▲ Next.js`, subsequent `Compiled /page` lines should be tagged `next`, not `devserver`).
+### Tool: `get_events`
 
-### 2. `src/hub.ts` — extensions (do not break existing behavior)
+Returns events from the ring buffer.
 
-Add to the existing hub:
+Input schema:
 
-**Source detection integration:**
-
-- On startup, run `detectFramework(options.cmd)` to get initial source hint
-- For each stdout/stderr line, run `classifyOutput(line)` and use the result as the event source
-- Once framework is locked (detected from output), use that source for all subsequent dev server events
-
-**New HTTP endpoints:**
-
-```
-GET  /status     → { connectedClients: number, isDevServerRunning: boolean, detectedFramework: string | null }
-POST /command    → accepts { command: "snapshot_dom" | "capture_react" }
-                   broadcasts command to all connected WS extension clients
-                   returns 202 Accepted immediately
+```typescript
+{
+  limit?: number;   // default 50, max 500, clamp silently (never error on out-of-range)
+  source?: string;  // filter by EventSource — invalid value returns empty array, not error
+  level?: string;   // filter by EventLevel — invalid value returns empty array, not error
+  since?: number;   // Unix ms — only events with ts > since
+}
 ```
 
-**WebSocket protocol extension:**
+Returns: JSON-serialized `DaibugEvent[]` as a text content block.
 
-- The hub must handle two message types from connected clients:
-  1. `DaibugEvent` (existing — extension sends events to hub)
-  2. Command acknowledgement (extension confirms it received a command)
-- When hub receives a `POST /command`, it broadcasts `{ type: "command", command: "snapshot_dom" }` to all WS clients
-- When extension receives this command, it captures the DOM/React state and sends back a `browser:dom` event
+Logic:
 
-### 3. `extension/` (new directory)
-
-Build a Chrome/Edge Manifest V3 extension. Structure:
-
-```
-extension/
-├── manifest.json
-├── background.js     (compiled from src — service worker)
-├── content.js        (compiled from src — injected into pages)
-├── devtools.html     (devtools panel entry)
-├── devtools.js       (compiled from src — devtools panel)
-└── icons/
-    └── icon48.png    (any 48x48 placeholder PNG)
-```
-
-**manifest.json requirements:**
-
-- `manifest_version: 3`
-- Background: service worker
-- Content scripts: match `http://localhost/*` and `http://127.0.0.1/*`
-- Permissions: `storage`, `scripting`, `tabs`
-- Devtools page registered
-
-**Communication architecture:**
-
-```
-Page context (injected by content script)
-  │  postMessage
-  ▼
-Content script
-  │  chrome.runtime.sendMessage
-  ▼
-Background service worker  ←→  WebSocket (ws://127.0.0.1:4999)  ←→  Hub
-  │                                                                    │
-  │  chrome.runtime.sendMessage                                        │
-  ▼                                                                    │
-DevTools panel (chrome.devtools.network) ─────────────────────────────┘
-```
-
-**Content script behavior:**
-
-1. On inject, check if URL is `localhost` or `127.0.0.1` — if not, do nothing
-2. Inject a script into the page context that overrides `console.log/warn/error/debug`, `window.onerror`, `window.onunhandledrejection`, `window.fetch`, and `XMLHttpRequest.prototype.open/send`
-3. Intercepted events are `postMessage`d to the content script
-4. Content script relays to background via `chrome.runtime.sendMessage`
-
-**Background service worker behavior:**
-
-1. Maintain a WebSocket connection to `ws://127.0.0.1:4999`
-2. On WS disconnect, reconnect with exponential backoff (1s, 2s, 4s, 8s, max 30s)
-3. On receiving a message from content/devtools scripts, format it as a `DaibugEvent` and send via WS
-4. On receiving a command from Hub (via WS), relay to devtools panel via `chrome.runtime.sendMessage`
-
-**DevTools panel behavior:**
-
-1. Use `chrome.devtools.network.onRequestFinished` to capture network events
-2. Format each request as a `browser:network` DaibugEvent and send to background
-3. On receiving `snapshot_dom` command: serialize `document.documentElement.outerHTML` and node count, send as `browser:dom` event
-4. On receiving `capture_react` command: read `window.__REACT_DEVTOOLS_GLOBAL_HOOK__` fiber tree, serialize component names and state, send as `browser:dom` event with `type: "react-tree"`
+1. Call `hub.getEvents()` (synchronous)
+2. Apply filters in order: source → level → since → limit (take last N after filtering)
+3. Return `JSON.stringify(filteredEvents, null, 2)`
 
 ---
 
-## Build Order
+### Tool: `get_network_log`
 
-### Step 1 — Source detector (no browser needed)
+Returns network events since the last call. Stateful — advances a cursor per MCP session.
 
-```bash
-bun test tests/phase2/source-detection.test.ts
+Input schema:
+
+```typescript
+{
+  include_successful?: boolean;  // default true — include 2xx responses
+  include_failed?: boolean;      // default true — include 4xx/5xx responses
+}
 ```
 
-Build `src/detector.ts` until all source detection tests pass.
+Returns: JSON-serialized array of `browser:network` events since the cursor, then advances cursor to now.
 
-### Step 2 — Hub extensions (no browser needed)
+Logic:
 
-Integrate the detector into `hub.ts`. Add `/status` and `/command` endpoints.
+1. Filter `hub.getEvents()` to `source === 'browser:network'`
+2. Return only those with `ts > cursor`
+3. Update cursor to `Date.now()`
+4. Apply `include_successful` / `include_failed` filters based on `payload.status`
+   - successful: status 100–399
+   - failed: status 400+
 
-```bash
-# Confirm Phase 1 tests still pass
-bun test tests/phase1/
-
-# Run new hub tests
-bun test tests/phase2/hub-browser-events.test.ts
-```
-
-### Step 3 — Extension structure (no browser needed)
-
-Build the extension directory and manifest.
-
-```bash
-bun test tests/phase2/extension-structure.test.ts
-```
-
-### Step 4 — Install Playwright
-
-```bash
-bun add -d playwright
-bunx playwright install chromium
-```
-
-On Windows, Playwright will download Chromium to a local cache. This takes a few minutes on first run.
-
-### Step 5 — E2E tests
-
-Run each Playwright test file separately. They share a port range but should not conflict.
-
-```bash
-# Run headed if you need to debug visually
-# DAIBUG_E2E_HEADED=1 bun test tests/phase2/e2e-console.test.ts
-
-bun test tests/phase2/e2e-console.test.ts
-bun test tests/phase2/e2e-network.test.ts
-bun test tests/phase2/e2e-dom-react-reconnect.test.ts
-```
-
-**Windows-specific Playwright notes:**
-
-- Use `channel: 'chrome'` if Chrome is installed, otherwise use default Chromium download
-- Extensions require `--headless=new` flag (NOT `headless: true`) — already set in tests
-- If `--headless=new` fails, set `DAIBUG_E2E_HEADED=1` and run headed
-- Do not use `page.waitForNavigation()` with single-page test URLs — use `page.waitForTimeout()`
-
-### Step 6 — Full suite
-
-```bash
-# Phase 1 must still be fully green
-bun test tests/phase1/
-
-# Phase 2
-bun test tests/phase2/
-
-# Coverage
-bun test --coverage
-```
+The cursor is per-tool-instance (module level in `mcp-tools.ts`), not per-call.
 
 ---
 
-## Windows Compatibility Rules
+### Tool: `snapshot_dom`
 
-These are hard lessons from Phase 1. Do not repeat them.
+Triggers an on-demand DOM snapshot from the extension and returns the result.
 
-- **No `timeout /t N >nul`** — requires TTY, breaks in bun test runner
-- **No `sleep N`** — not available on Windows
-- **Use `ping -n (N+1) 127.0.0.1 >nul`** for idle waits in shell commands, OR use `node -e "setTimeout(()=>{},N*1000)"` for scripted behavior
-- **Use `node -e "..."` for any command that needs cross-platform scripting** — all tests use `tests/helpers/cmd.ts` helpers for this
-- **No `expect(promise).resolves.not.toThrow()`** — broken in bun:test. Use `await promise` directly
-- **All mock server commands use `tests/helpers/cmd.ts`** — import `idle()`, `emitLines()`, `MOCK_NEXT_SERVER`, `MOCK_VITE_SERVER` from there
+Input schema:
+
+```typescript
+{
+  selector?: string;  // CSS selector to scope snapshot — default is full document
+}
+```
+
+Returns: Serialized DOM tree as text, or error message if no extension is connected or timeout occurs.
+
+Logic:
+
+1. Send `{ type: 'command', command: 'snapshot_dom', selector }` via `hub.broadcastCommand()`
+2. Wait for a `browser:dom` event to appear in the event log (poll every 50ms)
+3. Timeout after 3000ms — return `{ error: 'DOM snapshot timed out — is the extension connected?' }`
+4. Return the `payload` of the first `browser:dom` event received after the command was sent
+
+---
+
+### Tool: `get_component_state`
+
+Triggers a React component tree capture from the extension.
+
+Input schema:
+
+```typescript
+{
+  component_name?: string;  // filter to subtree containing this component name
+}
+```
+
+Returns: Serialized React component tree as text, or error if no React detected or timeout.
+
+Logic:
+
+1. Send `{ type: 'command', command: 'get_component_state', componentName }` via `hub.broadcastCommand()`
+2. Wait for a `browser:dom` event with `payload.type === 'react_tree'` (poll every 50ms)
+3. Timeout after 3000ms — return `{ error: 'Component state capture timed out — is React DevTools hook available?' }`
+4. Return `payload`
+
+---
+
+### Tool: `evaluate_in_browser`
+
+Evaluates a JavaScript expression in the page context and returns the result.
+
+Input schema:
+
+```typescript
+{
+  expression: string;  // required — JS expression to evaluate
+  timeout?: number;    // ms to wait for result, default 3000, max 10000
+}
+```
+
+Returns: Stringified result of the expression, or error object.
+
+Logic:
+
+1. Validate `expression` is a non-empty string — return error if not
+2. Generate a unique `evaluationId` (`eval_${Date.now()}_${seq}`)
+3. Send `{ type: 'command', command: 'evaluate', expression, evaluationId }` via `hub.broadcastCommand()`
+4. Wait for a `browser:dom` event with `payload.evaluationId === evaluationId` (poll every 50ms)
+5. Timeout after `min(timeout, 10000)`ms
+6. Return `payload.result` on success, `payload.error` on failure
+
+**Sandboxing rules (enforced in the command, not the extension):**
+
+- Reject expressions containing `fetch(` targeting non-localhost URLs
+- Reject expressions containing `XMLHttpRequest` targeting non-localhost
+- Reject expressions accessing `process.env` — this is Hub-side; the browser doesn't have it anyway, but still reject
+- Everything else is allowed — the agent can freely query DOM, localStorage, component state, etc.
+
+---
+
+### Tool: `replay_interactions`
+
+Returns a record of recent user interactions captured by the extension.
+
+Input schema:
+
+```typescript
+{
+  limit?: number;  // default 50, max 200
+}
+```
+
+Returns: JSON-serialized array of interaction events from the replay buffer.
+
+Logic:
+
+1. Call `hub.getInteractions(limit)` — this is a new method you add to the Hub
+2. Interactions are stored in a separate ring buffer (capacity 200) in the Hub
+3. Each interaction event has shape:
+
+```typescript
+{
+  id: string;
+  ts: number;
+  type: 'click' | 'input' | 'scroll' | 'navigation' | 'keydown';
+  target?: string;   // CSS selector of the element
+  value?: string;    // for input events
+  url?: string;      // for navigation events
+  x?: number;        // for click/scroll
+  y?: number;
+}
+```
+
+4. The extension sends these as WebSocket messages with `source: 'browser:interaction'`
+5. The Hub stores them in the interactions buffer, NOT the main event ring buffer
+
+---
+
+### Tool: `clear_events`
+
+Clears the main event ring buffer.
+
+Input schema:
+
+```typescript
+{
+} // no arguments
+```
+
+Returns: `{ cleared: true, timestamp: number }` where timestamp is when the clear happened.
+
+Logic:
+
+1. Call `hub.clearEvents()` — this is a new method you add to Hub that calls `ringBuffer.clear()`
+2. Return confirmation object
+
+---
+
+## src/mcp-server.ts
+
+Export a factory function:
+
+```typescript
+export function createMcpServer(
+  hub: HubInstance,
+  options?: McpServerOptions,
+): McpServer;
+```
+
+Where `McpServer` has:
+
+- `start(): Promise<void>` — connects to stdio, begins processing messages
+- `stop(): Promise<void>` — closes the server
+
+Behavior:
+
+- Uses `@modelcontextprotocol/sdk` `Server` class with stdio transport
+- Registers all 7 tools from `createMcpTools(hub)`
+- Server name: `"daibug"`, version: read from `package.json`
+- On `tools/list`: returns all 7 tool definitions
+- On `tools/call`: routes to correct handler, wraps result in MCP content block format
+- On unknown method: returns JSON-RPC error `-32601` (method not found)
+- Errors from tool handlers: returned as MCP error content blocks, not process crashes
+
+---
+
+## Hub Extensions Required
+
+Add these methods to the `HubInstance` interface and `createHub` implementation:
+
+### `hub.broadcastCommand(command: HubCommand): void`
+
+Already exists from Phase 2. Verify it broadcasts to all connected WebSocket clients.
+
+### `hub.clearEvents(): void`
+
+Calls `ringBuffer.clear()`. No return value.
+
+### `hub.getInteractions(limit?: number): InteractionEvent[]`
+
+Returns last `limit` items from the interactions ring buffer (capacity 200).
+
+### `hub.onBrowserEvent(handler: (event: DaibugEvent) => void): () => void`
+
+Registers a listener that fires every time a new event is added to the ring buffer. Returns an unsubscribe function. Used by tool handlers that need to wait for specific events.
+
+---
+
+## src/index.ts Changes
+
+Add `--mcp` flag:
+
+```
+npx daibug dev --cmd "npm run dev" --mcp
+```
+
+When `--mcp` is present:
+
+1. Start the Hub normally
+2. Also start the MCP server (stdio)
+3. On SIGINT/SIGTERM: stop both Hub and MCP server before `process.exit(0)`
 
 ---
 
 ## Definition of Done
 
 ```bash
-# 1. No regressions
-bun test tests/phase1/
-# Expected: 87/87 pass
-
-# 2. Phase 2 tests
-bun test tests/phase2/
-# Expected: all pass
-
-# 3. Type safety
-bun run typecheck
-# Expected: zero errors
-
-# 4. Coverage
-bun test --coverage
-# Expected: ≥ 80% across all src/ files
-
-# 5. Real project smoke test
-# Start Hub against Fununu, open browser with extension loaded, check events flow
-bun run src/index.ts dev --cmd "cd D:\Dev\code-projects\2026\fununu && bun run dev"
-# Then open Chrome with extension, navigate to localhost:3000
-# Confirm browser:console and browser:network events appear in GET /events
+bun test tests/phase3/
 ```
 
-When all five pass, report the test count, coverage summary, and a sample of the event log from the Fununu smoke test showing at least one `browser:console` and one `browser:network` event.
+All tests pass.
+
+```bash
+bun test
+```
+
+All Phase 1 + Phase 2 + Phase 3 non-E2E tests pass (136 + new phase 3 count).
+
+```bash
+bun run typecheck
+```
+
+Zero TypeScript errors. Zero `any` types in production code.
+
+### Quality Gates (from Roadmap)
+
+- [ ] Claude Code connects to daibug as an MCP server
+- [ ] All 7 tools are discoverable via `tools/list`
+- [ ] `get_events` returns events from a real browser session
+- [ ] `evaluate_in_browser` result returned within 500ms (under normal conditions)
+- [ ] Agent can observe a console error, trace it to a component via `get_component_state`, identify file and line
+- [ ] End-to-end test: deliberate bug introduced → agent identifies root cause without human input
+- [ ] All tests pass
+
+---
+
+## Constraints
+
+- TypeScript throughout. Zero `any` in production code.
+- Runtime: Bun.
+- Use `@modelcontextprotocol/sdk` — do not hand-roll MCP protocol.
+- MCP server must not crash the process on tool errors — return error content blocks instead.
+- `evaluate_in_browser` sandboxing is enforced server-side before sending to extension.
+- All Hub methods remain synchronous where they were synchronous. `onBrowserEvent` is the only new event-driven addition.
+- Interactions buffer is separate from the main ring buffer. It does not count toward the 500-event cap.
