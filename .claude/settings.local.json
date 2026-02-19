@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(move:*)",
+      "Bash(cmd.exe /c \"mklink /J \"\"D:\\\\Dev\\\\code-projects\\\\2026\\\\daibug\\\\tests\\\\src\"\" \"\"D:\\\\Dev\\\\code-projects\\\\2026\\\\daibug\\\\src\"\"\")",
+      "Bash(cmd.exe /c \"mklink /J D:\\\\Dev\\\\code-projects\\\\2026\\\\daibug\\\\tests\\\\src D:\\\\Dev\\\\code-projects\\\\2026\\\\daibug\\\\src\")",
+      "Bash(cmd.exe /c \"mklink /J tests\\\\src src\")",
+      "Bash(powershell.exe:*)",
+      "Bash(bun install:*)",
+      "Bash(bun test:*)",
+      "Bash(node -e \"\nconst { spawn } = require\\(''child_process''\\);\nconst child = spawn\\(''cmd'', [''/c'', ''timeout /t 5 >nul''], { stdio: [''inherit'', ''pipe'', ''pipe''] }\\);\nchild.on\\(''exit'', \\(code\\) => console.log\\(''exited with code'', code, ''after'', Date.now\\(\\) - start, ''ms''\\)\\);\nconst start = Date.now\\(\\);\nsetTimeout\\(\\(\\) => { console.log\\(''alive after 2s''\\); }, 2000\\);\n\")",
+      "Bash(node -e:*)",
+      "Bash(node:*)",
+      "Bash(bun -e:*)",
+      "Bash(bun upgrade:*)",
+      "Bash(npx tsc:*)",
+      "Bash(bunx tsc:*)",
+      "Bash(git init:*)"
+    ]
+  }
+}
