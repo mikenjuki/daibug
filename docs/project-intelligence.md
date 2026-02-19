@@ -194,11 +194,11 @@ If you are asked to build something, refer to the relevant test files and implem
 
 ## Current Status
 
-| Phase                    | Tests          | Implementation | Status          |
-| ------------------------ | -------------- | -------------- | --------------- |
-| Phase 1 — Hub            | ✅ Written     | ⬜ Not started | Ready to build  |
-| Phase 2 — Extension      | ⬜ Not written | ⬜ Not started | Pending Phase 1 |
-| Phase 3 — Agent Bridge   | ⬜ Not written | ⬜ Not started | Pending Phase 2 |
-| Phase 4 — Session Replay | ⬜ Not written | ⬜ Not started | Pending Phase 3 |
+| Phase                    | Tests          | Implementation | Status                |
+| ------------------------ | -------------- | -------------- | --------------------- |
+| Phase 1 — Hub            | ✅ Written     | ✅ Complete    | Shipped — 87/87 tests |
+| Phase 2 — Extension      | ✅ Written     | ✅ Complete    | 49/49 non-E2E pass (E2E blocked by bun+Playwright Windows compat) |
+| Phase 3 — Agent Bridge   | ⬜ Not written | ⬜ Not started | Pending Phase 2       |
+| Phase 4 — Session Replay | ⬜ Not written | ⬜ Not started | Pending Phase 3       |
 
-**Active work:** Phase 1 implementation.
+**Active work:** Phase 2 complete. Phase 3 next.

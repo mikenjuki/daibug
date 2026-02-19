@@ -1,14 +1,60 @@
-# Daibug — Phase 1 Build Prompt
+# Daibug — Phase 2 Build Prompt
 
 ### Instructions for the AI Coding Agent
 
 ---
 
-## Your Job
+## Context
 
-Build the Phase 1 implementation of Daibug so that every test in `tests/phase1/` passes and coverage is at or above 80%.
+Phase 1 is complete. 87/87 tests pass. The Hub is built and verified against a real Next.js project (Fununu). Read `docs/progress.md` before starting — it contains lessons learned that directly affect this phase.
 
-You are not designing anything. You are not making product decisions. You are implementing what the tests demand, guided by the contracts already written. When the tests go green, Phase 1 is done. That is the only definition of done.
+Your job is Phase 2: the browser extension and the source detection fix.
+
+Phase 2 is done when every test in `tests/phase2/` passes.
+
+---
+
+## What Phase 1 Revealed (Read This First)
+
+The Phase 1 smoke test against a real Next.js project found that **all dev server output was tagged `source: "vite"` regardless of the actual framework**. This is a bug that must be fixed as part of Phase 2.
+
+The fix is a new module `src/detector.ts` that:
+
+1. Detects the framework from the command string when possible (e.g. `next dev` → `next`)
+2. Detects the framework from output patterns (e.g. `▲ Next.js` in stdout → `next`)
+3. Falls back to `devserver` for unknown frameworks
+
+`source: "vite"` should only be used when Vite is actually detected. `source: "devserver"` is the new fallback.
+
+---
+
+## Updated Types
+
+`src/types.ts` must be updated to add `devserver` as a valid EventSource. This is the only change permitted to types.ts.
+
+```typescript
+export type EventSource =
+  | "vite"
+  | "next"
+  | "devserver" // ← ADD THIS
+  | "browser:console"
+  | "browser:network"
+  | "browser:dom";
+```
+
+Also add a new HTTP endpoint shape and a command shape for Phase 2:
+
+```typescript
+export interface HubStatus {
+  connectedClients: number;
+  isDevServerRunning: boolean;
+  detectedFramework: EventSource | null;
+}
+
+export interface HubCommand {
+  command: "snapshot_dom" | "capture_react";
+}
+```
 
 ---
 
@@ -18,215 +64,258 @@ You are not designing anything. You are not making product decisions. You are im
 daibug/
 ├── docs/
 │   ├── ROADMAP.md
-│   └── IMPLEMENTATION_CONTRACT.md   ← your primary reference
+│   ├── IMPLEMENTATION_CONTRACT.md
+│   ├── PHASE2_BUILD_PROMPT.md        ← this file
+│   └── progress.md
 ├── tests/
-│   └── phase1/
-│       ├── event-schema.test.ts
-│       ├── ring-buffer.test.ts
-│       ├── hub-api.test.ts
-│       ├── hub-websocket.test.ts
-│       ├── hub-capture.test.ts
-│       └── hub-lifecycle.test.ts
-├── src/
-│   └── types.ts                     ← DO NOT MODIFY
-├── package.json
-└── vitest.config.ts
+│   ├── helpers/
+│   │   ├── cmd.ts                    ← cross-platform command helpers
+│   │   └── test-page-server.ts       ← Bun HTTP server for Playwright tests
+│   ├── phase1/                       ← do not touch
+│   └── phase2/
+│       ├── source-detection.test.ts
+│       ├── hub-browser-events.test.ts
+│       ├── extension-structure.test.ts
+│       ├── e2e-console.test.ts
+│       ├── e2e-network.test.ts
+│       └── e2e-dom-react-reconnect.test.ts
+└── src/
+    ├── types.ts          ← update ONLY to add devserver + new interfaces
+    ├── event.ts          ← do not touch
+    ├── ring-buffer.ts    ← do not touch
+    ├── hub.ts            ← extend (do not break Phase 1 behavior)
+    └── index.ts          ← do not touch
 ```
 
-**Never modify files in `tests/`, `docs/`, `src/types.ts`, `package.json`, or `vitest.config.ts`.** If a test seems wrong, it is not wrong — your implementation is wrong.
+**Never modify test files. Never break Phase 1 tests. Run `bun test tests/phase1/` after every significant change to confirm nothing regressed.**
 
 ---
 
 ## What You Must Build
 
-Create these files inside `src/`:
+### 1. `src/detector.ts` (new file)
 
-```
-src/
-├── types.ts          ← already exists, do not touch
-├── event.ts          ← create this
-├── ring-buffer.ts    ← create this
-├── hub.ts            ← create this
-└── index.ts          ← create this (CLI entry point)
-```
+Exports two functions:
 
-The exact specification for each file is in `docs/IMPLEMENTATION_CONTRACT.md`. Read it before writing a single line of code.
+```typescript
+// Detect framework from the command string. Returns null if ambiguous.
+export function detectFramework(cmd: string): EventSource | null;
 
----
-
-## Runtime & Tooling
-
-**Use Bun exclusively.** No npm, no yarn, no npx.
-
-```bash
-# Install dependencies
-bun install
-
-# Run tests
-bun test
-
-# Run tests with coverage
-bun test --coverage
-
-# Type check
-bun run typecheck
-
-# Run the hub manually (for smoke testing)
-bun run src/index.ts dev --cmd "echo hello"
+// Classify a single line of output. Always returns a source — never null.
+export function classifyOutput(line: string): EventSource;
 ```
 
-Vitest is configured to run with Bun as the runtime. Do not change `vitest.config.ts`.
+Detection rules:
 
-If you need to add a dev dependency (e.g. `ws` for WebSocket client in tests), add it with:
+- Command contains `next` (case-insensitive) → `'next'`
+- Command contains `vite` (case-insensitive) → `'vite'`
+- Command is ambiguous (`bun run dev`, `npm run dev`) → `null`
+- Output contains `Next.js`, `▲ Next.js`, `next dev`, `Turbopack` → `'next'`
+- Output contains `VITE`, `vite` (as a word boundary), `➜  Local:` → `'vite'`
+- Anything else → `'devserver'`
 
-```bash
-bun add -d <package>
+Once a framework is positively identified from output, the detector should lock in that source for subsequent ambiguous lines. (e.g. after seeing `▲ Next.js`, subsequent `Compiled /page` lines should be tagged `next`, not `devserver`).
+
+### 2. `src/hub.ts` — extensions (do not break existing behavior)
+
+Add to the existing hub:
+
+**Source detection integration:**
+
+- On startup, run `detectFramework(options.cmd)` to get initial source hint
+- For each stdout/stderr line, run `classifyOutput(line)` and use the result as the event source
+- Once framework is locked (detected from output), use that source for all subsequent dev server events
+
+**New HTTP endpoints:**
+
+```
+GET  /status     → { connectedClients: number, isDevServerRunning: boolean, detectedFramework: string | null }
+POST /command    → accepts { command: "snapshot_dom" | "capture_react" }
+                   broadcasts command to all connected WS extension clients
+                   returns 202 Accepted immediately
 ```
 
-If you need a runtime dependency for `src/`:
+**WebSocket protocol extension:**
 
-```bash
-bun add <package>
+- The hub must handle two message types from connected clients:
+  1. `DaibugEvent` (existing — extension sends events to hub)
+  2. Command acknowledgement (extension confirms it received a command)
+- When hub receives a `POST /command`, it broadcasts `{ type: "command", command: "snapshot_dom" }` to all WS clients
+- When extension receives this command, it captures the DOM/React state and sends back a `browser:dom` event
+
+### 3. `extension/` (new directory)
+
+Build a Chrome/Edge Manifest V3 extension. Structure:
+
+```
+extension/
+├── manifest.json
+├── background.js     (compiled from src — service worker)
+├── content.js        (compiled from src — injected into pages)
+├── devtools.html     (devtools panel entry)
+├── devtools.js       (compiled from src — devtools panel)
+└── icons/
+    └── icon48.png    (any 48x48 placeholder PNG)
 ```
 
-The only permitted runtime dependencies for Phase 1 are:
+**manifest.json requirements:**
 
-- `ws` — WebSocket server
-- Node built-ins: `child_process`, `http`, `net`, `path`, `os`
+- `manifest_version: 3`
+- Background: service worker
+- Content scripts: match `http://localhost/*` and `http://127.0.0.1/*`
+- Permissions: `storage`, `scripting`, `tabs`
+- Devtools page registered
 
-Do not reach for Express, Fastify, or any HTTP framework. The HTTP server in Phase 1 is small enough to build with Node's `http` module directly.
+**Communication architecture:**
+
+```
+Page context (injected by content script)
+  │  postMessage
+  ▼
+Content script
+  │  chrome.runtime.sendMessage
+  ▼
+Background service worker  ←→  WebSocket (ws://127.0.0.1:4999)  ←→  Hub
+  │                                                                    │
+  │  chrome.runtime.sendMessage                                        │
+  ▼                                                                    │
+DevTools panel (chrome.devtools.network) ─────────────────────────────┘
+```
+
+**Content script behavior:**
+
+1. On inject, check if URL is `localhost` or `127.0.0.1` — if not, do nothing
+2. Inject a script into the page context that overrides `console.log/warn/error/debug`, `window.onerror`, `window.onunhandledrejection`, `window.fetch`, and `XMLHttpRequest.prototype.open/send`
+3. Intercepted events are `postMessage`d to the content script
+4. Content script relays to background via `chrome.runtime.sendMessage`
+
+**Background service worker behavior:**
+
+1. Maintain a WebSocket connection to `ws://127.0.0.1:4999`
+2. On WS disconnect, reconnect with exponential backoff (1s, 2s, 4s, 8s, max 30s)
+3. On receiving a message from content/devtools scripts, format it as a `DaibugEvent` and send via WS
+4. On receiving a command from Hub (via WS), relay to devtools panel via `chrome.runtime.sendMessage`
+
+**DevTools panel behavior:**
+
+1. Use `chrome.devtools.network.onRequestFinished` to capture network events
+2. Format each request as a `browser:network` DaibugEvent and send to background
+3. On receiving `snapshot_dom` command: serialize `document.documentElement.outerHTML` and node count, send as `browser:dom` event
+4. On receiving `capture_react` command: read `window.__REACT_DEVTOOLS_GLOBAL_HOOK__` fiber tree, serialize component names and state, send as `browser:dom` event with `type: "react-tree"`
 
 ---
 
 ## Build Order
 
-Follow this order. Each step unblocks the next.
-
-### Step 1 — Read the contracts
-
-Before writing any code:
-
-1. Read `docs/IMPLEMENTATION_CONTRACT.md` fully
-2. Read `src/types.ts` fully
-3. Read every test file in `tests/phase1/` fully
-
-Understand what is being tested before you implement. The tests are the spec.
-
-### Step 2 — Build `src/event.ts`
-
-Implement `createEvent()`. Run only the event tests first:
+### Step 1 — Source detector (no browser needed)
 
 ```bash
-bun test tests/phase1/event-schema.test.ts
+bun test tests/phase2/source-detection.test.ts
 ```
 
-All tests in that file must pass before moving on.
+Build `src/detector.ts` until all source detection tests pass.
 
-### Step 3 — Build `src/ring-buffer.ts`
+### Step 2 — Hub extensions (no browser needed)
 
-Implement `createRingBuffer()`. Run only the ring buffer tests:
+Integrate the detector into `hub.ts`. Add `/status` and `/command` endpoints.
 
 ```bash
-bun test tests/phase1/ring-buffer.test.ts
+# Confirm Phase 1 tests still pass
+bun test tests/phase1/
+
+# Run new hub tests
+bun test tests/phase2/hub-browser-events.test.ts
 ```
 
-All tests in that file must pass before moving on.
+### Step 3 — Extension structure (no browser needed)
 
-### Step 4 — Build `src/hub.ts`
-
-This is the most complex file. Build it in layers:
-
-1. First, implement the internal event log (ring buffer integration + `getEvents()`)
-2. Then, implement child process spawning and stdout/stderr capture
-3. Then, implement the HTTP server
-4. Finally, implement the WebSocket server
-
-Run tests incrementally as you build each layer:
+Build the extension directory and manifest.
 
 ```bash
-bun test tests/phase1/hub-capture.test.ts
-bun test tests/phase1/hub-api.test.ts
-bun test tests/phase1/hub-websocket.test.ts
-bun test tests/phase1/hub-lifecycle.test.ts
+bun test tests/phase2/extension-structure.test.ts
 ```
 
-### Step 5 — Build `src/index.ts`
-
-The CLI entry point. Parses `--cmd` argument, creates and starts a hub, handles `SIGINT`/`SIGTERM` for clean shutdown.
+### Step 4 — Install Playwright
 
 ```bash
-# Smoke test manually
-bun run src/index.ts dev --cmd "echo hello"
-# Should start, print a log line, and be killable with Ctrl+C
+bun add -d playwright
+bunx playwright install chromium
 ```
 
-### Step 6 — Full test run + coverage
+On Windows, Playwright will download Chromium to a local cache. This takes a few minutes on first run.
+
+### Step 5 — E2E tests
+
+Run each Playwright test file separately. They share a port range but should not conflict.
 
 ```bash
+# Run headed if you need to debug visually
+# DAIBUG_E2E_HEADED=1 bun test tests/phase2/e2e-console.test.ts
+
+bun test tests/phase2/e2e-console.test.ts
+bun test tests/phase2/e2e-network.test.ts
+bun test tests/phase2/e2e-dom-react-reconnect.test.ts
+```
+
+**Windows-specific Playwright notes:**
+
+- Use `channel: 'chrome'` if Chrome is installed, otherwise use default Chromium download
+- Extensions require `--headless=new` flag (NOT `headless: true`) — already set in tests
+- If `--headless=new` fails, set `DAIBUG_E2E_HEADED=1` and run headed
+- Do not use `page.waitForNavigation()` with single-page test URLs — use `page.waitForTimeout()`
+
+### Step 6 — Full suite
+
+```bash
+# Phase 1 must still be fully green
+bun test tests/phase1/
+
+# Phase 2
+bun test tests/phase2/
+
+# Coverage
 bun test --coverage
 ```
 
-Every test must pass. Coverage must be ≥ 80% on lines, functions, branches, and statements across all `src/` files.
+---
+
+## Windows Compatibility Rules
+
+These are hard lessons from Phase 1. Do not repeat them.
+
+- **No `timeout /t N >nul`** — requires TTY, breaks in bun test runner
+- **No `sleep N`** — not available on Windows
+- **Use `ping -n (N+1) 127.0.0.1 >nul`** for idle waits in shell commands, OR use `node -e "setTimeout(()=>{},N*1000)"` for scripted behavior
+- **Use `node -e "..."` for any command that needs cross-platform scripting** — all tests use `tests/helpers/cmd.ts` helpers for this
+- **No `expect(promise).resolves.not.toThrow()`** — broken in bun:test. Use `await promise` directly
+- **All mock server commands use `tests/helpers/cmd.ts`** — import `idle()`, `emitLines()`, `MOCK_NEXT_SERVER`, `MOCK_VITE_SERVER` from there
 
 ---
 
-## Behaviour Rules (Critical)
-
-These rules are enforced by the tests. Violations will cause test failures.
-
-**Event IDs must be unique.** Even if two events are created in the same millisecond, their IDs must differ (sequence counter handles this).
-
-**The HTTP server must bind to `127.0.0.1` only.** Never `0.0.0.0`. This is a security requirement from the cross-phase standards.
-
-**The WebSocket server must bind to `127.0.0.1` only.** Same reason.
-
-**`stop()` must kill the child process.** Do not just close the servers and leave the dev server running. Send `SIGTERM` first, then `SIGKILL` after 2 seconds if it hasn't exited. Test `hub-lifecycle.test.ts` checks for orphan processes.
-
-**`getEvents()` is synchronous.** It returns the ring buffer contents directly. No async, no await, no network call.
-
-**New WebSocket connections do NOT receive the backlog.** The backlog is available via `GET /events`. WebSocket is for live events only.
-
-**The hub must not crash if the dev server crashes.** Log the crash as an event with `level: 'error'` and `payload: { exitCode: number }`, then stay alive.
-
-**All async operations must have timeouts.** Nothing should wait forever. If the dev server doesn't start within a reasonable time, surface an error event.
-
----
-
-## How to Verify You're Done
-
-Run this sequence:
+## Definition of Done
 
 ```bash
-# 1. Type safety
+# 1. No regressions
+bun test tests/phase1/
+# Expected: 87/87 pass
+
+# 2. Phase 2 tests
+bun test tests/phase2/
+# Expected: all pass
+
+# 3. Type safety
 bun run typecheck
 # Expected: zero errors
 
-# 2. Full test suite
-bun test
-# Expected: all tests pass, zero failures
-
-# 3. Coverage
+# 4. Coverage
 bun test --coverage
-# Expected: lines ≥ 80%, functions ≥ 80%, branches ≥ 80%, statements ≥ 80%
+# Expected: ≥ 80% across all src/ files
 
-# 4. Manual smoke test
-bun run src/index.ts dev --cmd "echo 'hello from dev server'"
-# Expected: hub starts, event appears in log, Ctrl+C shuts down cleanly
-
-# 5. API smoke test (with hub running in another terminal)
-curl http://127.0.0.1:5000/events
-# Expected: { "events": [...], "total": N }
+# 5. Real project smoke test
+# Start Hub against Fununu, open browser with extension loaded, check events flow
+bun run src/index.ts dev --cmd "cd D:\Dev\code-projects\2026\fununu && bun run dev"
+# Then open Chrome with extension, navigate to localhost:3000
+# Confirm browser:console and browser:network events appear in GET /events
 ```
 
-If all five pass, Phase 1 is done. Report the test output and coverage summary.
-
----
-
-## What to Do If a Test Fails
-
-1. Read the test carefully — the failure message tells you exactly what it expected vs what it got
-2. Check `docs/IMPLEMENTATION_CONTRACT.md` for the relevant spec
-3. Fix the implementation — do not modify the test
-4. Re-run the specific failing test file before running the full suite
-
-Do not move to the next phase until every test in `tests/phase1/` is green.
+When all five pass, report the test count, coverage summary, and a sample of the event log from the Fununu smoke test showing at least one `browser:console` and one `browser:network` event.

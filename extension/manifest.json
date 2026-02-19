@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Daibug",
+  "version": "0.1.0",
+  "description": "Browser-to-CLI AI debugging bridge — streams console, network, and DOM events to the Daibug Hub",
+  "permissions": ["storage", "scripting", "tabs"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "devtools_page": "devtools.html",
+  "icons": {
+    "48": "icons/icon48.png"
+  }
+}

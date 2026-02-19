@@ -11,6 +11,7 @@
 export type EventSource =
   | "vite"
   | "next"
+  | "devserver"
   | "browser:console"
   | "browser:network"
   | "browser:dom";
@@ -65,4 +66,14 @@ export interface HubInstance {
 export interface GetEventsResponse {
   events: DaibugEvent[];
   total: number;
+}
+
+export interface HubStatus {
+  connectedClients: number;
+  isDevServerRunning: boolean;
+  detectedFramework: EventSource | null;
+}
+
+export interface HubCommand {
+  command: "snapshot_dom" | "capture_react";
 }

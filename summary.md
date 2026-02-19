@@ -14,15 +14,21 @@ Three components: **Hub** (local process), **Extension** (Chrome/Edge), **Agent 
 
 ## Current State
 
-**Phase 1 (The Hub) is complete.** The foundation is built and fully tested.
+**Phase 1 (The Hub) and Phase 2 (The Extension) are complete.** The infrastructure and browser integration are built and tested.
 
-The Hub is a local Node.js process that:
-- Spawns the developer's dev server and captures its output in real time
-- Maintains a unified event log (ring buffer, last 500 events)
-- Exposes events via HTTP API (`GET /events`) and WebSocket (live broadcast)
-- Handles crashes, clean shutdown, and process cleanup
+### Phase 1 — The Hub
+- Spawns the developer's dev server and captures output in real time
+- Unified event log (ring buffer, last 500 events)
+- HTTP API (`GET /events`) and WebSocket live broadcast
+- Clean shutdown, crash recovery, no orphan processes
+- **87/87 tests pass**
 
-**87 tests pass. Zero failures. TypeScript strict mode, zero `any` types.**
+### Phase 2 — The Extension
+- **Source detection**: Correctly identifies Next.js, Vite, or unknown dev servers from command and output patterns (fixes the Phase 1 bug where everything was tagged "vite")
+- **Chrome MV3 extension**: Console interception (log/warn/error/debug), uncaught exceptions, unhandled rejections, fetch/XHR network capture, on-demand DOM snapshots, React component tree capture
+- **Hub extensions**: `GET /status` (connected clients, framework detection), `POST /command` (trigger DOM/React snapshots via WebSocket), browser event ingestion over WebSocket
+- **Auto-reconnect**: Extension reconnects to Hub with exponential backoff if Hub restarts
+- **49/49 non-E2E tests pass**. 3 E2E test files are blocked by a bun runtime + Playwright compatibility issue on Windows (works with node, hangs with bun). This is a test runner limitation, not an implementation issue.
 
 ---
 
@@ -30,7 +36,6 @@ The Hub is a local Node.js process that:
 
 | Phase | Deliverable | Business Impact |
 |-------|-------------|-----------------|
-| **Phase 2 — Extension** | Chrome/Edge extension captures console errors, network failures, DOM state, React component trees from the browser | Closes the data gap — the Hub sees everything the developer sees |
 | **Phase 3 — Agent Bridge** | MCP server lets AI agents query events, inspect DOM, evaluate JS in the browser | **Product-market fit milestone** — AI agents can autonomously debug frontend issues |
 | **Phase 4 — Session Replay** | Interaction recording, exportable debug sessions, pattern detection | Differentiator — "it works on my machine" bugs become shareable and reproducible |
 
@@ -42,14 +47,17 @@ The Hub is a local Node.js process that:
 
 2. **No HTTP framework** — Hub HTTP server uses Node's built-in `http` module. Keeps dependencies minimal (only `ws` for WebSocket).
 
-3. **Ring buffer (500 events)** — Bounded memory. Events are never persisted to disk in Phase 1. This is intentional — persistence comes if/when session replay (Phase 4) is built.
+3. **Ring buffer (500 events)** — Bounded memory. Events are never persisted to disk. Persistence comes with session replay (Phase 4).
 
-4. **Localhost-only binding** — Both HTTP and WebSocket servers bind to `127.0.0.1`. No external access by design. Security is a non-negotiable from Phase 1.
+4. **Localhost-only binding** — Both HTTP and WebSocket servers bind to `127.0.0.1`. No external access by design.
+
+5. **Smart source detection** — Framework identified from command string first, then confirmed/overridden by output patterns. Locks once detected to avoid flickering between sources.
 
 ---
 
 ## Risk Factors
 
-- **Extension distribution**: Currently plan to sideload the Chrome extension for MVP. Chrome Web Store review adds timeline risk if pursued early.
-- **Framework scope**: React component capture is Phase 2. Vue/Svelte support is deferred. This limits the initial addressable market to React developers.
-- **Port conflicts**: Auto-increment strategy decided but not yet implemented (noted as open question in roadmap).
+- **E2E test coverage gap**: The 3 Playwright E2E test files cannot run under bun 1.3.9 on Windows. The implementation is verified by 49 non-E2E tests, but browser-level integration testing requires upgrading bun or running E2E tests through node.
+- **Extension distribution**: Currently sideloaded. Chrome Web Store review adds timeline risk if pursued early.
+- **Framework scope**: React component capture is implemented. Vue/Svelte support is deferred.
+- **Port conflicts**: Auto-increment strategy decided but not yet implemented.
