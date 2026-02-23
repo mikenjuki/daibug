@@ -382,6 +382,53 @@ export function createMcpTools(hub: HubInstance): McpTool[] {
     },
   };
 
+  const capture_storage: McpTool = {
+    name: "capture_storage",
+    description:
+      "Capture localStorage, sessionStorage, and cookies from connected browser clients",
+    inputSchema: {
+      type: "object",
+      properties: {
+        timeout: { type: "number" },
+      },
+    },
+    async handler(args) {
+      const timeout = Math.min(
+        typeof args.timeout === "number" ? args.timeout : 3000,
+        10000,
+      );
+
+      hub.broadcastCommand({ type: "command", command: "capture_storage" });
+
+      return new Promise<ReturnType<typeof textResult>>((resolve) => {
+        let settled = false;
+        const unsubscribe = hub.onBrowserEvent((event: DaibugEvent) => {
+          if (
+            settled ||
+            event.source !== "browser:storage" ||
+            event.payload.type !== "storage_snapshot"
+          ) {
+            return;
+          }
+          settled = true;
+          unsubscribe();
+          resolve(textResult(event.payload));
+        });
+
+        setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          unsubscribe();
+          resolve(
+            errorResult(
+              "Timeout waiting for storage snapshot - no extension connected or responding",
+            ),
+          );
+        }, timeout);
+      });
+    },
+  };
+
   const evaluate_in_browser: McpTool = {
     name: "evaluate_in_browser",
     description:
@@ -791,6 +838,7 @@ export function createMcpTools(hub: HubInstance): McpTool[] {
     get_network_log,
     snapshot_dom,
     get_component_state,
+    capture_storage,
     evaluate_in_browser,
     replay_interactions,
     clear_events,

@@ -115,7 +115,7 @@ describe("MCP tools/list", () => {
     expect(response.jsonrpc).toBe("2.0");
     expect(response.id).toBe(1);
     expect(response.result).toBeDefined();
-    expect(response.result.tools).toHaveLength(7);
+    expect(response.result.tools).toHaveLength(8);
   });
 
   it("each tool in tools/list has name, description, inputSchema", async () => {

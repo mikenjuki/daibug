@@ -81,3 +81,15 @@ Phase 4 is now fully implemented and validated.
 
 - `bun test tests/phase4/` -> **167/167 passing**
 - `npm test` -> **213/213 passing**
+
+
+//////
+ So here's the situation:                                                         Feature: Network requests
+  Backend support?: Yes (browser:network)                                          Extension captures it?: Yes — working now
+  ────────────────────────────────────────                                         Feature: Console logs
+  Backend support?: Yes (browser:console)
+  Extension captures it?: Yes — working now
+  ────────────────────────────────────────
+  Feature: DOM snapshots
+  Backend support?: Yes (browser:dom)
+  Extension captures it?: Yes — via snapshot_dom command

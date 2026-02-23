@@ -7,73 +7,42 @@
  *
  * Uses script.src (not script.textContent) to comply with Chrome's
  * Content Security Policy which blocks inline scripts.
+ *
+ * WS connections are only attempted to ports the background service
+ * worker has confirmed are alive, eliminating noisy connection errors.
  */
 
 (function () {
   // Only run on localhost or 127.0.0.1
   const host = window.location.hostname;
   if (host !== "localhost" && host !== "127.0.0.1") return;
-  const HUB_CANDIDATE_PORTS = [
-    4999,
-    4850,
-    4851,
-    4860,
-    4861,
-    4870,
-    4871,
-    4875,
-    4876,
-  ];
-  const DISCOVERY_INTERVAL = 400;
-  const MAX_RECONNECT_DELAY = 3000;
+
   const hubs = new Map();
   const EVENT_SOURCES = new Set([
     "browser:console",
     "browser:network",
     "browser:dom",
+    "browser:storage",
   ]);
-
-  function getHub(port) {
-    let hub = hubs.get(port);
-    if (!hub) {
-      hub = { ws: null, reconnectDelay: 250, reconnectTimer: null };
-      hubs.set(port, hub);
-    }
-    return hub;
-  }
 
   function forwardCommand(command) {
     if (typeof command !== "string") return;
     window.postMessage({ _daibug_command: true, command }, "*");
   }
 
-  function scheduleReconnect(port) {
-    const hub = getHub(port);
-    if (hub.reconnectTimer) return;
-    hub.reconnectTimer = setTimeout(() => {
-      hub.reconnectTimer = null;
-      hub.reconnectDelay = Math.min(hub.reconnectDelay * 2, MAX_RECONNECT_DELAY);
-      connectToPort(port);
-    }, hub.reconnectDelay);
-  }
-
   function connectToPort(port) {
-    const hub = getHub(port);
+    const existing = hubs.get(port);
     if (
-      hub.ws &&
-      (hub.ws.readyState === WebSocket.OPEN ||
-        hub.ws.readyState === WebSocket.CONNECTING)
+      existing &&
+      (existing.readyState === WebSocket.OPEN ||
+        existing.readyState === WebSocket.CONNECTING)
     ) {
       return;
     }
 
     try {
       const ws = new WebSocket("ws://127.0.0.1:" + port);
-      hub.ws = ws;
-
-      ws.onopen = () => {
-        hub.reconnectDelay = 250;
-      };
+      hubs.set(port, ws);
 
       ws.onmessage = (event) => {
         try {
@@ -85,9 +54,8 @@
       };
 
       ws.onclose = () => {
-        if (hub.ws === ws) {
-          hub.ws = null;
-          scheduleReconnect(port);
+        if (hubs.get(port) === ws) {
+          hubs.delete(port);
         }
       };
 
@@ -95,18 +63,12 @@
     } catch {}
   }
 
-  function discoverAll() {
-    for (const port of HUB_CANDIDATE_PORTS) {
-      connectToPort(port);
-    }
-  }
-
   function sendToOpenHubs(eventPayload) {
     const raw = JSON.stringify(eventPayload);
     let sent = false;
-    for (const [, hub] of hubs) {
-      if (hub.ws && hub.ws.readyState === WebSocket.OPEN) {
-        hub.ws.send(raw);
+    for (const [, ws] of hubs) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(raw);
         sent = true;
       }
     }
@@ -134,18 +96,24 @@
     }
   });
 
-  // Listen for commands from background (relayed from Hub)
+  // Listen for commands and hub notifications from background
   chrome.runtime.onMessage.addListener((message) => {
     if (message && message.type === "command") {
       forwardCommand(message.command);
     }
+    if (message && message.type === "daibug_hub_available" && typeof message.port === "number") {
+      connectToPort(message.port);
+    }
   });
 
-  discoverAll();
-  setInterval(discoverAll, DISCOVERY_INTERVAL);
-
-  // Wake the service worker and trigger immediate hub discovery on localhost pages.
-  chrome.runtime.sendMessage({ type: "daibug_page_ready" }).catch(() => {});
+  // Ask background for active hub ports — no blind WS attempts
+  chrome.runtime.sendMessage({ type: "daibug_page_ready" }, (response) => {
+    if (response && Array.isArray(response.wsPorts)) {
+      for (const port of response.wsPorts) {
+        connectToPort(port);
+      }
+    }
+  });
 
   // Inject the page-context interception script via src (CSP-compliant)
   const script = document.createElement("script");

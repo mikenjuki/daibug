@@ -199,9 +199,9 @@ If you are asked to build something, refer to the relevant test files and implem
 | Phase 1 — Hub            | ✅ Written     | ✅ Complete    | Shipped — 87/87 tests |
 | Phase 2 — Extension      | ✅ Written     | ✅ Complete    | 157/157 pass (136 non-E2E + 21 E2E) |
 | Phase 3 — Agent Bridge   | ✅ Written     | ✅ Complete    | Shipped — 77/77 tests |
-| Phase 4 — Session Replay | ⬜ Not written | ⬜ Not started | Pending Phase 3       |
+| Phase 4 — Session Replay | ✅ Written     | ✅ Complete    | Shipped — all tests pass |
 
-**Active work:** Phase 3 complete. Phase 4 next.
+**Active work:** All 4 phases complete. Project is feature-complete.
 
 ---
 

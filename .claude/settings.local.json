@@ -38,7 +38,9 @@
       "Bash(del \"D:\\\\Dev\\\\code-projects\\\\2026\\\\daibug\\\\diag-content.mjs\")",
       "Bash(npm run test:e2e:*)",
       "Bash(npm test:*)",
-      "Bash(tasklist:*)"
+      "Bash(tasklist:*)",
+      "Bash(git -C D:/Dev/code-projects/2026/daibug log --oneline -10)",
+      "Bash(find:*)"
     ]
   }
 }

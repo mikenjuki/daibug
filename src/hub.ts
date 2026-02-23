@@ -494,7 +494,7 @@ export function createHub(options: HubOptions): HubInstance {
         const body = await readBody(req);
         const parsed = JSON.parse(body) as { command?: unknown };
         const command = parsed.command;
-        if (command !== "snapshot_dom" && command !== "capture_react") {
+        if (command !== "snapshot_dom" && command !== "capture_react" && command !== "capture_storage") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Invalid command" }));
           return;

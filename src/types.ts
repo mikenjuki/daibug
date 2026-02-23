@@ -67,6 +67,7 @@ export interface StorageSnapshot {
   tabId?: number;
   localStorage: Record<string, string>;
   sessionStorage: Record<string, string>;
+  cookies?: Record<string, string>;
 }
 
 export interface SessionEnvironment {
@@ -228,7 +229,7 @@ export interface HubStatus {
 }
 
 export interface HubCommand {
-  command: "snapshot_dom" | "capture_react";
+  command: "snapshot_dom" | "capture_react" | "capture_storage";
 }
 
 export interface HubPorts {

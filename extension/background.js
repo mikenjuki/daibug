@@ -21,6 +21,7 @@ const hubs = new Map();
 
 function connectToPort(port) {
   const existing = hubs.get(port);
+  if (existing && existing.reconnectTimer) return;
   if (existing && existing.ws &&
       (existing.ws.readyState === WebSocket.OPEN ||
        existing.ws.readyState === WebSocket.CONNECTING)) {
@@ -37,6 +38,7 @@ function connectToPort(port) {
 
     socket.onopen = () => {
       hub.reconnectDelay = 1000;
+      notifyContentScripts(port);
     };
 
     socket.onmessage = (event) => {
@@ -76,6 +78,21 @@ function sendToAllHubs(event) {
       hub.ws.send(msg);
     }
   }
+}
+
+function notifyContentScripts(port) {
+  chrome.tabs
+    .query({ url: LOCALHOST_URL_PATTERNS })
+    .then((tabs) => {
+      for (const tab of tabs) {
+        if (typeof tab.id === "number") {
+          chrome.tabs
+            .sendMessage(tab.id, { type: "daibug_hub_available", port })
+            .catch(() => {});
+        }
+      }
+    })
+    .catch(() => {});
 }
 
 function relayCommandToLocalTabs(command) {
@@ -146,7 +163,13 @@ async function discoverViaHttp() {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === "daibug_page_ready") {
     discoverAll();
-    sendResponse({ ok: true });
+    const activePorts = [];
+    for (const [port, hub] of hubs) {
+      if (hub.ws && hub.ws.readyState === WebSocket.OPEN) {
+        activePorts.push(port);
+      }
+    }
+    sendResponse({ ok: true, wsPorts: activePorts });
     return false;
   }
 

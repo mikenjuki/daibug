@@ -170,8 +170,51 @@
       send("browser:dom", "info", { trigger: "on-demand", nodeCount, snapshot });
     } else if (command === "capture_react") {
       captureReactTree();
+    } else if (command === "capture_storage") {
+      captureStorage();
     }
   });
+
+  function captureStorage() {
+    var ls = {};
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var key = localStorage.key(i);
+        if (key !== null) ls[key] = localStorage.getItem(key) || "";
+      }
+    } catch (e) { /* access may be blocked */ }
+
+    var ss = {};
+    try {
+      for (var i = 0; i < sessionStorage.length; i++) {
+        var key = sessionStorage.key(i);
+        if (key !== null) ss[key] = sessionStorage.getItem(key) || "";
+      }
+    } catch (e) { /* access may be blocked */ }
+
+    var cookies = {};
+    try {
+      var pairs = document.cookie.split(";");
+      for (var i = 0; i < pairs.length; i++) {
+        var pair = pairs[i].trim();
+        if (!pair) continue;
+        var eqIndex = pair.indexOf("=");
+        if (eqIndex === -1) {
+          cookies[pair] = "";
+        } else {
+          cookies[pair.slice(0, eqIndex)] = pair.slice(eqIndex + 1);
+        }
+      }
+    } catch (e) { /* access may be blocked */ }
+
+    send("browser:storage", "info", {
+      type: "storage_snapshot",
+      url: window.location.href,
+      localStorage: ls,
+      sessionStorage: ss,
+      cookies: cookies,
+    });
+  }
 
   function captureReactTree() {
     const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__;

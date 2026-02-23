@@ -8,7 +8,7 @@ import {
 } from "./config";
 import { createHub } from "./hub";
 import { createMcpServer } from "./mcp-server";
-import type { DaibugConfig } from "./types";
+import type { DaibugConfig, DaibugEvent } from "./types";
 
 export interface ParsedCli extends Partial<DaibugConfig> {
   cmd?: string;
@@ -136,6 +136,88 @@ function extractConfigOverrides(parsed: ParsedCli): Partial<DaibugConfig> {
   };
 }
 
+const C = {
+  reset: "\x1b[0m",
+  bold: "\x1b[1m",
+  dim: "\x1b[2m",
+  red: "\x1b[31m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  blue: "\x1b[34m",
+  magenta: "\x1b[35m",
+  cyan: "\x1b[36m",
+  white: "\x1b[37m",
+};
+
+const DEV_SERVER_SOURCES = new Set(["vite", "next", "devserver"]);
+
+function stripLocalhostOrigin(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
+      return parsed.pathname + parsed.search + parsed.hash;
+    }
+  } catch { /* not a URL */ }
+  return url;
+}
+
+function statusColor(status: number): string {
+  if (status >= 200 && status < 300) return C.green;
+  if (status >= 300 && status < 400) return C.cyan;
+  if (status >= 400 && status < 500) return C.yellow;
+  if (status >= 500) return C.red;
+  return C.white;
+}
+
+function formatEvent(event: DaibugEvent): string {
+  // Dev server output — pass through as-is (already colored by Next.js/Vite)
+  if (DEV_SERVER_SOURCES.has(event.source)) {
+    return String(event.payload.message ?? "");
+  }
+
+  // Network events — Next.js route-log style
+  if (event.source === "browser:network") {
+    const method = String(event.payload.method ?? "GET");
+    const rawUrl = String(event.payload.url ?? "");
+    const urlPath = stripLocalhostOrigin(rawUrl);
+    const status = typeof event.payload.status === "number" ? event.payload.status : 0;
+    const duration = typeof event.payload.duration === "number" ? event.payload.duration : 0;
+    const sc = statusColor(status);
+    return `${C.green}${method}${C.reset} ${urlPath} ${sc}${status}${C.reset} ${C.dim}in ${duration}ms${C.reset}`;
+  }
+
+  // Console events — colored bullet + dim tag + message
+  if (event.source === "browser:console") {
+    const msg = String(event.payload.message ?? "");
+    const summary = msg.length > 200 ? msg.slice(0, 200) + "..." : msg;
+    let bullet: string;
+    if (event.level === "error") bullet = `${C.red}\u25cf${C.reset}`;
+    else if (event.level === "warn") bullet = `${C.yellow}\u25cf${C.reset}`;
+    else if (event.level === "debug") bullet = `${C.dim}\u25cf${C.reset}`;
+    else bullet = `${C.blue}\u25cf${C.reset}`;
+    return `${bullet} ${C.dim}console${C.reset} ${summary}`;
+  }
+
+  // Storage events — dim one-liner with item counts
+  if (event.source === "browser:storage") {
+    const ls = event.payload.localStorage;
+    const ss = event.payload.sessionStorage;
+    const ck = event.payload.cookies;
+    const lsCount = ls && typeof ls === "object" ? Object.keys(ls).length : 0;
+    const ssCount = ss && typeof ss === "object" ? Object.keys(ss).length : 0;
+    const ckCount = ck && typeof ck === "object" ? Object.keys(ck).length : 0;
+    return `${C.dim}\u25cf storage${C.reset} ${C.dim}local:${lsCount} session:${ssCount} cookies:${ckCount}${C.reset}`;
+  }
+
+  // Fallback for other browser events (e.g. browser:dom)
+  const msg =
+    typeof event.payload.message === "string"
+      ? event.payload.message
+      : JSON.stringify(event.payload);
+  const summary = msg.length > 200 ? msg.slice(0, 200) + "..." : msg;
+  return `${C.dim}[${event.source}]${C.reset} ${summary}`;
+}
+
 export async function runCli(argv = process.argv.slice(2)): Promise<void> {
   const parsed = parseCli(argv);
   if (!parsed.cmd) {
@@ -188,10 +270,38 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
 
   try {
     await hub.start();
-    console.log(`daibug hub started - HTTP: ${hub.httpPort}, WS: ${hub.wsPort}`);
+
+    const out = parsed.mcp ? process.stderr : process.stdout;
+    const write = (s: string) => out.write(s + "\n");
+
+    write(`daibug hub started - HTTP: ${hub.httpPort}, WS: ${hub.wsPort}`);
+
+    // Live terminal event display
+    const seen = new Set<string>();
+    hub.onBrowserEvent((event: DaibugEvent) => {
+      if (seen.has(event.id)) return;
+      seen.add(event.id);
+      write(formatEvent(event));
+    });
+
     if (mcpServer) {
       await mcpServer.start();
-      console.log("daibug MCP server started");
+      write("daibug MCP server started");
+    }
+
+    if (parsed.mcp) {
+      const thisDir = path.dirname(import.meta.filename ?? new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+      const mcpStdioPath = path.resolve(thisDir, "mcp-stdio.ts");
+      write("");
+      write("To connect Claude Code, add to .claude/settings.json:");
+      write(JSON.stringify({
+        mcpServers: {
+          daibug: {
+            command: "bun",
+            args: [mcpStdioPath],
+          },
+        },
+      }, null, 2));
     }
   } catch (error) {
     console.error("Failed to start hub:", error);

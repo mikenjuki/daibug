@@ -28,9 +28,9 @@ function makeEvent(
 // ─── Tool Discovery ──────────────────────────────────────────────────────────
 
 describe("createMcpTools — tool registry", () => {
-  it("returns exactly 7 tools", () => {
+  it("returns exactly 8 tools", () => {
     const tools = createMcpTools(makeHub());
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(8);
   });
 
   it("exposes the correct tool names", () => {
@@ -40,6 +40,7 @@ describe("createMcpTools — tool registry", () => {
     expect(names).toContain("get_network_log");
     expect(names).toContain("snapshot_dom");
     expect(names).toContain("get_component_state");
+    expect(names).toContain("capture_storage");
     expect(names).toContain("evaluate_in_browser");
     expect(names).toContain("replay_interactions");
     expect(names).toContain("clear_events");
